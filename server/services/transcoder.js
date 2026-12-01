@@ -321,6 +321,8 @@ export function getActiveStreamCount() {
 export function buildOriginalRemuxOptions(startTimeSeconds = 0, options = {}) {
   const audioBitrate = options.audioBitrate || '160k';
   const isSourceHevc = Boolean(options.isSourceHevc);
+  const parsedAudioIdx = parseAudioTrackParam(options.audioTrackIndex);
+  const audioTrackIndex = parsedAudioIdx !== null ? parsedAudioIdx : 0;
 
   const inputOptions = [
     '-probesize', '5000000',
@@ -339,7 +341,7 @@ export function buildOriginalRemuxOptions(startTimeSeconds = 0, options = {}) {
 
   const outputOptions = [
     '-map', '0:v:0',
-    '-map', '0:a:0?',
+    '-map', `0:a:${audioTrackIndex}?`,
     '-c:v', 'copy',
   ];
 
@@ -461,6 +463,9 @@ export async function streamOriginalRemux(gcsPath, startTimeSeconds = 0, req, re
   const item = options.item || mediaDB.getByGcsPath(gcsPath);
   const sessionKey = options.sessionId || (req.query?.sid ? String(req.query.sid) : null);
 
+  const effectiveAudioIndex = await resolveStreamAudioTrackIndex(item, gcsPath, options, req);
+  if (clientClosed || res.destroyed || res.writableEnded) return;
+
   const signedUrl = await getCachedSignedReadUrl(gcsPath, 120);
   if (clientClosed || res.destroyed || res.writableEnded) return;
 
@@ -470,6 +475,7 @@ export async function streamOriginalRemux(gcsPath, startTimeSeconds = 0, req, re
   const { inputOptions, outputOptions } = buildOriginalRemuxOptions(startTimeSeconds, {
     audioBitrate: options.audioBitrate || '160k',
     isSourceHevc,
+    audioTrackIndex: effectiveAudioIndex,
   });
 
   res.writeHead(200, {
@@ -489,7 +495,7 @@ export async function streamOriginalRemux(gcsPath, startTimeSeconds = 0, req, re
   const cleanup = registerActiveStream(sessionKey, command, res);
 
   command.on('start', (cmdline) => {
-    console.log(`[Remux Original Stream Started (t=${Math.round(startTimeSeconds)}s)]: ${cmdline.substring(0, 110)}...`);
+    console.log(`[Remux Original Stream Started (t=${Math.round(startTimeSeconds)}s, audio=0:a:${effectiveAudioIndex})]: ${cmdline.substring(0, 110)}...`);
   });
 
   command.on('error', (err) => {
@@ -545,6 +551,9 @@ export async function streamTranscodedVideo(gcsPath, quality, startTimeSeconds =
 
   if (clientClosed || res.destroyed || res.writableEnded) return;
 
+  const effectiveAudioIndex = await resolveStreamAudioTrackIndex(item, gcsPath, options, req);
+  if (clientClosed || res.destroyed || res.writableEnded) return;
+
   const plan = computeEffectiveTranscodePlan(item, quality, requestedCodec, {
     clientSupportsHevc,
     clientSupportsAv1,
@@ -552,11 +561,12 @@ export async function streamTranscodedVideo(gcsPath, quality, startTimeSeconds =
 
   // Smart Remux shortcut for 1080p-low when original 1080p file is already low-bandwidth
   if (plan.shouldSmartRemux) {
-    console.log(`[Smart 1080p-Low] Source is already optimized (${plan.sourceTotalKbps} kbps <= 1450 kbps). Using zero-loss Smart Remux.`);
+    console.log(`[Smart 1080p-Low] Source is already optimized (${plan.sourceTotalKbps} kbps <= 1450 kbps). Using zero-loss Smart Remux (audio=0:a:${effectiveAudioIndex}).`);
     return streamOriginalRemux(gcsPath, startTimeSeconds, req, res, {
       item,
       sessionId: sessionKey,
       audioBitrate: plan.audioBitrate,
+      audioTrackIndex: effectiveAudioIndex,
     });
   }
 
@@ -619,7 +629,7 @@ export async function streamTranscodedVideo(gcsPath, quality, startTimeSeconds =
     .format('mp4')
     .outputOptions([
       '-map', '0:v:0',
-      '-map', '0:a:0?',
+      '-map', `0:a:${effectiveAudioIndex}?`,
       '-vf', `scale=-2:min(${plan.profile.height}\\,trunc(ih/2)*2)`,
       ...videoCodecArgs,
       '-c:a', 'aac',
@@ -638,7 +648,7 @@ export async function streamTranscodedVideo(gcsPath, quality, startTimeSeconds =
 
   command.on('start', (cmdline) => {
     console.log(
-      `[FFMPEG Transcode Started: ${quality} | codec=${plan.codec} | maxrate=${plan.effectiveMaxrateKbps}k (src=${plan.sourceTotalKbps || '?'}k)]: ${cmdline.substring(0, 100)}...`
+      `[FFMPEG Transcode Started: ${quality} | codec=${plan.codec} | audio=0:a:${effectiveAudioIndex} | maxrate=${plan.effectiveMaxrateKbps}k (src=${plan.sourceTotalKbps || '?'}k)]: ${cmdline.substring(0, 100)}...`
     );
   });
 
@@ -1327,53 +1337,539 @@ export async function getOrGenerateThumbnail(mediaId, gcsPath, requestedVariant 
 }
 
 const subtitleTracksCache = new Map();
+const audioTracksCache = new Map();
+const inFlightMediaProbes = new Map();
 const BITMAP_SUBTITLE_CODECS = new Set(['hdmv_pgs_subtitle', 'dvd_subtitle', 'dvb_subtitle', 'xsub']);
+
+const LANGUAGE_ALIASES = {
+  en: 'eng',
+  eng: 'eng',
+  es: 'spa',
+  spa: 'spa',
+  fr: 'fra',
+  fre: 'fra',
+  fra: 'fra',
+  de: 'deu',
+  ger: 'deu',
+  deu: 'deu',
+  it: 'ita',
+  ita: 'ita',
+  pt: 'por',
+  por: 'por',
+  ru: 'rus',
+  rus: 'rus',
+  uk: 'ukr',
+  ukr: 'ukr',
+  zh: 'zho',
+  chi: 'zho',
+  zho: 'zho',
+  ja: 'jpn',
+  jpn: 'jpn',
+  ko: 'kor',
+  kor: 'kor',
+  ar: 'ara',
+  ara: 'ara',
+  hi: 'hin',
+  hin: 'hin',
+  tr: 'tur',
+  tur: 'tur',
+  pl: 'pol',
+  pol: 'pol',
+  nl: 'nld',
+  dut: 'nld',
+  nld: 'nld',
+  sv: 'swe',
+  swe: 'swe',
+  da: 'dan',
+  dan: 'dan',
+  fi: 'fin',
+  fin: 'fin',
+  no: 'nor',
+  nor: 'nor',
+  nob: 'nor',
+  cs: 'ces',
+  cze: 'ces',
+  ces: 'ces',
+  el: 'ell',
+  gre: 'ell',
+  ell: 'ell',
+  he: 'heb',
+  heb: 'heb',
+  hu: 'hun',
+  hun: 'hun',
+  id: 'ind',
+  ind: 'ind',
+  ro: 'ron',
+  rum: 'ron',
+  ron: 'ron',
+  th: 'tha',
+  tha: 'tha',
+  vi: 'vie',
+  vie: 'vie',
+  bg: 'bul',
+  bul: 'bul',
+  hr: 'hrv',
+  hrv: 'hrv',
+  sl: 'slv',
+  slv: 'slv',
+  sk: 'slk',
+  slo: 'slk',
+  slk: 'slk',
+  et: 'est',
+  est: 'est',
+  lv: 'lav',
+  lav: 'lav',
+  lt: 'lit',
+  lit: 'lit',
+  fa: 'fas',
+  per: 'fas',
+  fas: 'fas',
+  sr: 'srp',
+  srp: 'srp',
+  scc: 'srp',
+  ca: 'cat',
+  cat: 'cat',
+  tl: 'tgl',
+  fil: 'tgl',
+  tgl: 'tgl',
+  ms: 'msa',
+  may: 'msa',
+  msa: 'msa',
+  sw: 'swa',
+  swa: 'swa',
+  ta: 'tam',
+  tam: 'tam',
+  te: 'tel',
+  tel: 'tel',
+  bn: 'ben',
+  ben: 'ben',
+  ur: 'urd',
+  urd: 'urd',
+};
 
 const LANGUAGE_MAP = {
   eng: 'English',
+  en: 'English',
   spa: 'Spanish',
+  es: 'Spanish',
   fre: 'French',
   fra: 'French',
+  fr: 'French',
   ger: 'German',
   deu: 'German',
+  de: 'German',
   ita: 'Italian',
+  it: 'Italian',
   por: 'Portuguese',
+  pt: 'Portuguese',
   rus: 'Russian',
+  ru: 'Russian',
+  ukr: 'Ukrainian',
+  uk: 'Ukrainian',
   chi: 'Chinese',
   zho: 'Chinese',
+  zh: 'Chinese',
   jpn: 'Japanese',
+  ja: 'Japanese',
   kor: 'Korean',
+  ko: 'Korean',
   ara: 'Arabic',
+  ar: 'Arabic',
   hin: 'Hindi',
+  hi: 'Hindi',
   tur: 'Turkish',
+  tr: 'Turkish',
   pol: 'Polish',
+  pl: 'Polish',
   dut: 'Dutch',
   nld: 'Dutch',
+  nl: 'Dutch',
   swe: 'Swedish',
+  sv: 'Swedish',
   dan: 'Danish',
+  da: 'Danish',
   fin: 'Finnish',
+  fi: 'Finnish',
   nor: 'Norwegian',
   nob: 'Norwegian',
+  no: 'Norwegian',
   cze: 'Czech',
   ces: 'Czech',
+  cs: 'Czech',
   gre: 'Greek',
   ell: 'Greek',
+  el: 'Greek',
   heb: 'Hebrew',
+  he: 'Hebrew',
   hun: 'Hungarian',
+  hu: 'Hungarian',
   ind: 'Indonesian',
+  id: 'Indonesian',
   rum: 'Romanian',
   ron: 'Romanian',
+  ro: 'Romanian',
   tha: 'Thai',
+  th: 'Thai',
   vie: 'Vietnamese',
+  vi: 'Vietnamese',
   bul: 'Bulgarian',
+  bg: 'Bulgarian',
   hrv: 'Croatian',
+  hr: 'Croatian',
   slv: 'Slovenian',
+  sl: 'Slovenian',
   slo: 'Slovak',
   slk: 'Slovak',
+  sk: 'Slovak',
   est: 'Estonian',
+  et: 'Estonian',
   lav: 'Latvian',
+  lv: 'Latvian',
   lit: 'Lithuanian',
+  lt: 'Lithuanian',
+  per: 'Persian',
+  fas: 'Persian',
+  fa: 'Persian',
+  srp: 'Serbian',
+  scc: 'Serbian',
+  sr: 'Serbian',
+  cat: 'Catalan',
+  ca: 'Catalan',
+  fil: 'Filipino',
+  tgl: 'Filipino',
+  tl: 'Filipino',
+  may: 'Malay',
+  msa: 'Malay',
+  ms: 'Malay',
+  swa: 'Swahili',
+  sw: 'Swahili',
+  tam: 'Tamil',
+  ta: 'Tamil',
+  tel: 'Telugu',
+  te: 'Telugu',
+  ben: 'Bengali',
+  bn: 'Bengali',
+  urd: 'Urdu',
+  ur: 'Urdu',
 };
+
+export function canonicalizeLanguageCode(code) {
+  const raw = String(code || '').toLowerCase().trim().split(/[-_]/)[0];
+  if (!raw || raw === 'und' || raw === 'unk') return 'und';
+  return LANGUAGE_ALIASES[raw] || raw;
+}
+
+export function parseAudioTrackParam(rawValue) {
+  if (rawValue === undefined || rawValue === null || rawValue === '' || rawValue === 'auto') {
+    return null;
+  }
+  const str = String(rawValue).trim();
+  if (!/^\d+$/.test(str)) return null;
+  const idx = Number.parseInt(str, 10);
+  if (!Number.isInteger(idx) || idx < 0 || idx > 64) return null;
+  return idx;
+}
+
+export function formatChannelLayoutLabel(channels, channelLayout = '') {
+  const layout = String(channelLayout || '').toLowerCase();
+  const ch = Number(channels) || 0;
+  if (ch === 8 || layout.includes('7.1')) return '7.1';
+  if (ch === 6 || layout.includes('5.1')) return '5.1';
+  if (ch === 2 || layout.includes('stereo')) return 'Stereo';
+  if (ch === 1 || layout.includes('mono')) return 'Mono';
+  if (ch > 0) return `${ch}ch`;
+  return '';
+}
+
+export function parseAudioStreamsFromProbe(streams = []) {
+  if (!Array.isArray(streams)) return [];
+  const audioStreams = [];
+  let audioIndex = 0;
+
+  for (const s of streams) {
+    if (s?.codec_type !== 'audio') continue;
+    const rawLang = (s.tags?.language || 'und').toLowerCase().trim();
+    const langCode = canonicalizeLanguageCode(rawLang);
+    const langName = LANGUAGE_MAP[langCode] || LANGUAGE_MAP[rawLang] || (langCode !== 'und' ? langCode.toUpperCase() : '');
+    const rawTitle = String(s.tags?.title || '').trim();
+
+    let label = '';
+    if (rawTitle) {
+      if (langName && rawTitle.toLowerCase().includes(langName.toLowerCase())) {
+        label = rawTitle;
+      } else if (langName) {
+        label = `${langName} (${rawTitle})`;
+      } else {
+        label = rawTitle;
+      }
+    } else if (langName) {
+      label = langName;
+    } else {
+      label = `Audio ${audioIndex + 1}`;
+    }
+
+    const disp = s.disposition || {};
+    const isDefault = Boolean(disp.default === 1);
+    const isOriginal = Boolean(disp.original === 1) || /\boriginal\b/i.test(rawTitle);
+    const isCommentary =
+      Boolean(disp.comment === 1) || /\b(commentary|director'?s?\s+commentary)\b/i.test(rawTitle);
+    const isAudioDescription =
+      Boolean(disp.visual_impaired === 1 || disp.descriptions === 1) ||
+      /\b(audio\s*description|descriptive|visually\s*impaired|narration)\b/i.test(rawTitle) ||
+      /(?:^|[\s(\[-])AD(?:$|[\s)\]-])/.test(rawTitle);
+
+    audioStreams.push({
+      trackIndex: audioIndex,
+      language: langCode,
+      label,
+      title: rawTitle,
+      codec: String(s.codec_name || '').toLowerCase(),
+      channels: Number(s.channels) || 0,
+      channelLayout: formatChannelLayoutLabel(s.channels, s.channel_layout),
+      isDefault,
+      isOriginal,
+      isCommentary,
+      isAudioDescription,
+    });
+    audioIndex++;
+  }
+
+  return audioStreams;
+}
+
+export function parseSubtitleStreamsFromProbe(streams = []) {
+  if (!Array.isArray(streams)) return [];
+  const subStreams = [];
+  let subIndex = 0;
+
+  for (const s of streams) {
+    if (s?.codec_type !== 'subtitle') continue;
+    const isBitmap = BITMAP_SUBTITLE_CODECS.has(s.codec_name);
+    const rawLang = (s.tags?.language || 'und').toLowerCase().trim();
+    const langCode = canonicalizeLanguageCode(rawLang);
+    const langName = LANGUAGE_MAP[langCode] || LANGUAGE_MAP[rawLang] || (langCode !== 'und' ? langCode.toUpperCase() : 'Unknown');
+    const customTitle = s.tags?.title;
+    const label = customTitle
+      ? (customTitle.toLowerCase().includes(langName.toLowerCase()) ? customTitle : `${langName} (${customTitle})`)
+      : langName;
+
+    if (!isBitmap) {
+      subStreams.push({
+        id: `embedded_${subIndex}`,
+        trackIndex: subIndex,
+        language: rawLang || 'und',
+        label: label || `Track ${subIndex + 1}`,
+        codec: s.codec_name,
+        isCustom: false,
+      });
+    }
+    subIndex++;
+  }
+
+  return subStreams;
+}
+
+/**
+ * Selects the best audio track index for a preferred language (defaulting to English).
+ * Strongly avoids commentary and audio-description tracks when a main track exists,
+ * and falls back cleanly to the container's default track for non-English titles.
+ */
+export function selectPreferredAudioTrackIndex(tracks, preferredLang = 'eng') {
+  if (!Array.isArray(tracks) || tracks.length === 0) return 0;
+  if (tracks.length === 1) return tracks[0].trackIndex ?? 0;
+
+  const targetLang = canonicalizeLanguageCode(preferredLang || 'eng');
+  const targetLangName = LANGUAGE_MAP[targetLang]?.toLowerCase() || '';
+
+  const trackMatchesLang = (t) => {
+    if (!t || targetLang === 'und') return false;
+    if (canonicalizeLanguageCode(t.language) === targetLang) return true;
+    if (targetLangName) {
+      const hay = `${t.label || ''} ${t.title || ''}`.toLowerCase();
+      return new RegExp(`\\b${targetLangName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i').test(hay);
+    }
+    return false;
+  };
+
+  const scoreTrack = (t, isLangMatch) => {
+    let score = 0;
+    if (isLangMatch) score += 1000;
+    if (!t.isCommentary) score += 200;
+    if (!t.isAudioDescription) score += 200;
+    if (t.isOriginal) score += 40;
+    if (!isLangMatch && t.isDefault) score += 60;
+    if (isLangMatch && t.isDefault) score += 15;
+    if (t.channels >= 6) score += 10;
+    else if (t.channels >= 2) score += 5;
+    return score;
+  };
+
+  const matching = tracks.filter(trackMatchesLang);
+  const pool = matching.length > 0 ? matching : tracks;
+  const isLangPool = matching.length > 0;
+
+  let best = pool[0];
+  let bestScore = scoreTrack(best, isLangPool);
+  for (let i = 1; i < pool.length; i++) {
+    const cand = pool[i];
+    const candScore = scoreTrack(cand, isLangPool);
+    if (
+      candScore > bestScore ||
+      (candScore === bestScore && (cand.trackIndex ?? i) < (best.trackIndex ?? 0))
+    ) {
+      best = cand;
+      bestScore = candScore;
+    }
+  }
+
+  return Number.isInteger(best?.trackIndex) && best.trackIndex >= 0 ? best.trackIndex : 0;
+}
+
+/**
+ * Resolves the safe FFmpeg audio stream index (0:a:<index>?) given an optional
+ * requested index, available tracks, and preferred fallback language.
+ */
+export function resolveEffectiveAudioTrackIndex(requestedIndex, tracks = null, preferredLang = 'eng') {
+  const hasTracks = Array.isArray(tracks) && tracks.length > 0;
+  if (requestedIndex !== null && Number.isInteger(requestedIndex) && requestedIndex >= 0) {
+    if (!hasTracks) return requestedIndex;
+    if (tracks.some((t) => t.trackIndex === requestedIndex)) {
+      return requestedIndex;
+    }
+    return selectPreferredAudioTrackIndex(tracks, preferredLang);
+  }
+  if (hasTracks) {
+    return selectPreferredAudioTrackIndex(tracks, preferredLang);
+  }
+  return 0;
+}
+
+async function resolveStreamAudioTrackIndex(item, gcsPath, options = {}, req = null) {
+  const requestedRaw =
+    options.audioTrackIndex !== undefined ? options.audioTrackIndex : req?.query?.audio;
+  const requestedIndex = parseAudioTrackParam(requestedRaw);
+  const preferredLang = options.preferredAudioLang || req?.query?.audioLang || 'eng';
+
+  let tracks =
+    (item?.id && audioTracksCache.get(item.id)) ||
+    (Array.isArray(item?.audio_tracks) && item.audio_tracks.length > 0 ? item.audio_tracks : null);
+
+  if (requestedIndex !== null) {
+    return resolveEffectiveAudioTrackIndex(requestedIndex, tracks, preferredLang);
+  }
+
+  if (!tracks && item?.id && gcsPath) {
+    try {
+      tracks = await getAudioTracks(item.id, gcsPath);
+    } catch (_) {
+      tracks = null;
+    }
+  }
+
+  return resolveEffectiveAudioTrackIndex(null, tracks, preferredLang);
+}
+
+/**
+ * Unified single-pass ffprobe for embedded audio tracks, text subtitle tracks, and duration/codecs.
+ * Deduplicates concurrent probes for the same media item and persists audio_tracks to MongoDB.
+ */
+export async function probeMediaTracks(mediaId, gcsPath) {
+  const cacheKey = mediaId || gcsPath;
+  if (inFlightMediaProbes.has(cacheKey)) {
+    return inFlightMediaProbes.get(cacheKey);
+  }
+
+  const probePromise = (async () => {
+    try {
+      const signedUrl = await getCachedSignedReadUrl(gcsPath, 120);
+      const metadata = await new Promise((resolve) => {
+        let settled = false;
+        const finish = (val) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(val);
+        };
+        const timer = setTimeout(() => finish(null), 15000);
+        ffmpeg.ffprobe(signedUrl, (err, data) => {
+          if (err || !data || !Array.isArray(data.streams)) {
+            return finish(null);
+          }
+          finish(data);
+        });
+      });
+
+      if (!metadata) {
+        return { audioTracks: [], subtitleTracks: [] };
+      }
+
+      const audioTracks = parseAudioStreamsFromProbe(metadata.streams);
+      const subtitleTracks = parseSubtitleStreamsFromProbe(metadata.streams);
+
+      if (mediaId) {
+        audioTracksCache.set(mediaId, audioTracks);
+        subtitleTracksCache.set(mediaId, subtitleTracks);
+
+        const existing = mediaDB.getById(mediaId);
+        if (existing) {
+          const dur = metadata.format?.duration ? Math.round(parseFloat(metadata.format.duration)) : 0;
+          const br = metadata.format?.bit_rate ? Math.round(parseInt(metadata.format.bit_rate, 10) / 1000) : 0;
+          const vStream = metadata.streams.find((s) => s.codec_type === 'video');
+          const needsAudioPersist =
+            audioTracks.length > 0 &&
+            (!Array.isArray(existing.audio_tracks) || existing.audio_tracks.length !== audioTracks.length);
+          const needsDurationPersist = dur > 0 && (!existing.duration || existing.duration <= 0);
+
+          if (needsAudioPersist || needsDurationPersist) {
+            const computedKbps =
+              br ||
+              (existing.size_bytes > 0 && dur > 0 ? Math.round((existing.size_bytes * 8) / (dur * 1000)) : 0);
+            mediaDB
+              .upsert({
+                ...existing,
+                ...(audioTracks.length > 0 ? { audio_tracks: audioTracks } : {}),
+                duration: existing.duration > 0 ? existing.duration : dur,
+                bitrate_kbps: existing.bitrate_kbps > 0 ? existing.bitrate_kbps : computedKbps,
+                video_codec: existing.video_codec || vStream?.codec_name || undefined,
+                audio_codec: existing.audio_codec || audioTracks[0]?.codec || undefined,
+              })
+              .catch((err) => console.warn(`[Audio Tracks Persist Warning]: ${err.message}`));
+          }
+        }
+      }
+
+      return { audioTracks, subtitleTracks };
+    } catch (err) {
+      console.warn(`[Media Tracks Probe Error]: ${err.message}`);
+      return { audioTracks: [], subtitleTracks: [] };
+    } finally {
+      inFlightMediaProbes.delete(cacheKey);
+    }
+  })();
+
+  inFlightMediaProbes.set(cacheKey, probePromise);
+  return probePromise;
+}
+
+/**
+ * Returns embedded audio tracks for a media item (serving immediately from memory or MongoDB cache when present).
+ */
+export async function getAudioTracks(mediaId, gcsPath) {
+  const cached = mediaId ? audioTracksCache.get(mediaId) : null;
+  if (Array.isArray(cached) && cached.length > 0) {
+    return cached;
+  }
+
+  const item = mediaId ? mediaDB.getById(mediaId) : null;
+  if (Array.isArray(item?.audio_tracks) && item.audio_tracks.length > 0) {
+    audioTracksCache.set(mediaId, item.audio_tracks);
+    return item.audio_tracks;
+  }
+
+  if (!gcsPath) return [];
+  const { audioTracks } = await probeMediaTracks(mediaId, gcsPath);
+  return audioTracks;
+}
 
 /**
  * Probes media file with ffprobe to retrieve all available embedded text subtitle streams,
@@ -1383,49 +1879,8 @@ export async function getSubtitleTracks(mediaId, gcsPath) {
   let embeddedTracks = subtitleTracksCache.get(mediaId);
 
   if (!embeddedTracks) {
-    try {
-      const signedUrl = await getCachedSignedReadUrl(gcsPath, 120);
-      embeddedTracks = await new Promise((resolve) => {
-        ffmpeg.ffprobe(signedUrl, (err, metadata) => {
-          if (err || !metadata || !metadata.streams) {
-            return resolve([]);
-          }
-
-          const subStreams = [];
-          let subIndex = 0;
-
-          for (const s of metadata.streams) {
-            if (s.codec_type === 'subtitle') {
-              const isBitmap = BITMAP_SUBTITLE_CODECS.has(s.codec_name);
-              const langCode = (s.tags?.language || 'und').toLowerCase();
-              const langName = LANGUAGE_MAP[langCode] || (langCode !== 'und' ? langCode.toUpperCase() : 'Unknown');
-              const customTitle = s.tags?.title;
-              let label = customTitle
-                ? (customTitle.toLowerCase().includes(langName.toLowerCase()) ? customTitle : `${langName} (${customTitle})`)
-                : langName;
-
-              if (!isBitmap) {
-                subStreams.push({
-                  id: `embedded_${subIndex}`,
-                  trackIndex: subIndex,
-                  language: langCode,
-                  label: label || `Track ${subIndex + 1}`,
-                  codec: s.codec_name,
-                  isCustom: false,
-                });
-              }
-              subIndex++;
-            }
-          }
-          resolve(subStreams);
-        });
-      });
-
-      subtitleTracksCache.set(mediaId, embeddedTracks);
-    } catch (err) {
-      console.warn(`[Subtitle Tracks Probe Error]: ${err.message}`);
-      embeddedTracks = [];
-    }
+    const probed = await probeMediaTracks(mediaId, gcsPath);
+    embeddedTracks = probed.subtitleTracks || [];
   }
 
   const item = mediaDB.getById(mediaId);
@@ -1445,7 +1900,7 @@ export async function getSubtitleTracks(mediaId, gcsPath) {
 }
 
 /**
- * Probes and caches media duration (seconds) and bitrate (kbps).
+ * Probes and caches media duration (seconds), bitrate (kbps), and embedded audio tracks.
  * Automatically persists to database if missing.
  */
 export async function getOrProbeDuration(mediaId, gcsPath) {
@@ -1464,17 +1919,18 @@ export async function getOrProbeDuration(mediaId, gcsPath) {
         ])
         .ffprobe((err, data) => {
           if (err || !data || !data.format || !data.format.duration) {
-            return resolve({ duration: 0, bitrateKbps: 0, videoCodec: '', audioCodec: '' });
+            return resolve({ duration: 0, bitrateKbps: 0, videoCodec: '', audioCodec: '', audioTracks: [] });
           }
           const dur = Math.round(parseFloat(data.format.duration));
           const br = data.format.bit_rate ? Math.round(parseInt(data.format.bit_rate, 10) / 1000) : 0;
           const vStream = (data.streams || []).find((s) => s.codec_type === 'video');
-          const aStream = (data.streams || []).find((s) => s.codec_type === 'audio');
+          const audioTracks = parseAudioStreamsFromProbe(data.streams || []);
           resolve({
             duration: dur > 0 ? dur : 0,
             bitrateKbps: br > 0 ? br : 0,
             videoCodec: vStream?.codec_name || '',
-            audioCodec: aStream?.codec_name || '',
+            audioCodec: audioTracks[0]?.codec || '',
+            audioTracks,
           });
         });
     });
@@ -1483,15 +1939,20 @@ export async function getOrProbeDuration(mediaId, gcsPath) {
       const computedKbps = probeResult.bitrateKbps ||
         (existing.size_bytes > 0 ? Math.round((existing.size_bytes * 8) / (probeResult.duration * 1000)) : 0);
 
+      if (probeResult.audioTracks.length > 0) {
+        audioTracksCache.set(mediaId, probeResult.audioTracks);
+      }
+
       await mediaDB.upsert({
         ...existing,
         duration: probeResult.duration,
         bitrate_kbps: computedKbps,
         video_codec: existing.video_codec || probeResult.videoCodec || undefined,
         audio_codec: existing.audio_codec || probeResult.audioCodec || undefined,
+        ...(probeResult.audioTracks.length > 0 ? { audio_tracks: probeResult.audioTracks } : {}),
       });
       console.log(
-        `[Duration Cached]: ${existing.title} -> ${probeResult.duration}s (${Math.floor(probeResult.duration / 60)}m ${probeResult.duration % 60}s, ~${computedKbps} kbps)`
+        `[Duration Cached]: ${existing.title} -> ${probeResult.duration}s (${Math.floor(probeResult.duration / 60)}m ${probeResult.duration % 60}s, ~${computedKbps} kbps, ${probeResult.audioTracks.length} audio track(s))`
       );
     }
 
@@ -1559,6 +2020,14 @@ export default {
   buildOriginalRemuxOptions,
   registerActiveStream,
   getActiveStreamCount,
+  canonicalizeLanguageCode,
+  parseAudioTrackParam,
+  formatChannelLayoutLabel,
+  parseAudioStreamsFromProbe,
+  parseSubtitleStreamsFromProbe,
+  selectPreferredAudioTrackIndex,
+  resolveEffectiveAudioTrackIndex,
+  probeMediaTracks,
   convertSubtitleToWebVTT,
   getOrExtractSubtitles,
   saveCustomSubtitle,
@@ -1569,6 +2038,7 @@ export default {
   streamSubtitles,
   getThumbnailRedirectUrl,
   getOrGenerateThumbnail,
+  getAudioTracks,
   getSubtitleTracks,
   getOrProbeDuration,
   startThumbnailWarmer,

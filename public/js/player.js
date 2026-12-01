@@ -1,9 +1,9 @@
 /**
  * Kodimi Material 3 Video Player Controller
  * Enhanced with AV1/HEVC Low-Bandwidth Codec Negotiation, Smart 1080p-Low,
- * Debounced Zero-429 Seeking, and Persistent GCS Manual Subtitles (.SRT / .VTT / .ASS)
+ * Multi-Audio Track Switching, Debounced Zero-429 Seeking, and Persistent GCS Manual Subtitles (.SRT / .VTT / .ASS)
  */
-import { api, vaultState, profileState } from './api.js?v=33';
+import { api, vaultState, profileState } from './api.js?v=34';
 
 function escapePlayerHtml(str) {
   if (!str) return '';
@@ -255,6 +255,244 @@ export function canDirectPlayNativeMp4(media) {
   return isNativeVideo && isNativeAudio;
 }
 
+const CLIENT_AUDIO_LANG_ALIASES = {
+  en: 'eng',
+  eng: 'eng',
+  es: 'spa',
+  spa: 'spa',
+  fr: 'fra',
+  fre: 'fra',
+  fra: 'fra',
+  de: 'deu',
+  ger: 'deu',
+  deu: 'deu',
+  it: 'ita',
+  ita: 'ita',
+  pt: 'por',
+  por: 'por',
+  ru: 'rus',
+  rus: 'rus',
+  uk: 'ukr',
+  ukr: 'ukr',
+  zh: 'zho',
+  chi: 'zho',
+  zho: 'zho',
+  ja: 'jpn',
+  jpn: 'jpn',
+  ko: 'kor',
+  kor: 'kor',
+  ar: 'ara',
+  ara: 'ara',
+  hi: 'hin',
+  hin: 'hin',
+  tr: 'tur',
+  tur: 'tur',
+  pl: 'pol',
+  pol: 'pol',
+  nl: 'nld',
+  dut: 'nld',
+  nld: 'nld',
+  sv: 'swe',
+  swe: 'swe',
+  da: 'dan',
+  dan: 'dan',
+  fi: 'fin',
+  fin: 'fin',
+  no: 'nor',
+  nor: 'nor',
+  nob: 'nor',
+  cs: 'ces',
+  cze: 'ces',
+  ces: 'ces',
+  el: 'ell',
+  gre: 'ell',
+  ell: 'ell',
+  he: 'heb',
+  heb: 'heb',
+  hu: 'hun',
+  hun: 'hun',
+  id: 'ind',
+  ind: 'ind',
+  ro: 'ron',
+  rum: 'ron',
+  ron: 'ron',
+  th: 'tha',
+  tha: 'tha',
+  vi: 'vie',
+  vie: 'vie',
+  fa: 'fas',
+  per: 'fas',
+  fas: 'fas',
+  sr: 'srp',
+  srp: 'srp',
+  scc: 'srp',
+  ms: 'msa',
+  may: 'msa',
+  msa: 'msa',
+  sw: 'swa',
+  swa: 'swa',
+  tl: 'tgl',
+  fil: 'tgl',
+  tgl: 'tgl',
+};
+
+const CLIENT_AUDIO_LANG_NAMES = {
+  eng: 'english',
+  spa: 'spanish',
+  fra: 'french',
+  deu: 'german',
+  ita: 'italian',
+  por: 'portuguese',
+  rus: 'russian',
+  ukr: 'ukrainian',
+  zho: 'chinese',
+  jpn: 'japanese',
+  kor: 'korean',
+  ara: 'arabic',
+  hin: 'hindi',
+  tur: 'turkish',
+  pol: 'polish',
+  nld: 'dutch',
+  swe: 'swedish',
+  dan: 'danish',
+  fin: 'finnish',
+  nor: 'norwegian',
+  ces: 'czech',
+  ell: 'greek',
+  heb: 'hebrew',
+  hun: 'hungarian',
+  ind: 'indonesian',
+  ron: 'romanian',
+  tha: 'thai',
+  vie: 'vietnamese',
+  fas: 'persian',
+  srp: 'serbian',
+  msa: 'malay',
+  swa: 'swahili',
+  tgl: 'filipino',
+};
+
+export function normalizeClientAudioLang(code) {
+  const raw = String(code || '').toLowerCase().trim().split(/[-_]/)[0];
+  if (!raw || raw === 'und' || raw === 'unk') return 'und';
+  return CLIENT_AUDIO_LANG_ALIASES[raw] || raw;
+}
+
+export function getAudioPrefScopeKey(media) {
+  if (!media) return null;
+  if (media.type === 'series' || media.series_name) {
+    const rawName = (
+      media.series_name ||
+      String(media.title || '').replace(/\s*[-–:]\s*[sS]\d+[eE]\d+.*$/, '')
+    ).trim();
+    const norm = rawName.toLowerCase().replace(/[^a-z0-9]/g, '');
+    if (norm) return `series:${norm}`;
+  }
+  return media.id ? `media:${media.id}` : null;
+}
+
+export function formatAudioTrackShortCode(track) {
+  if (!track) return 'AUD';
+  const normLang = normalizeClientAudioLang(track.language);
+  if (normLang && normLang !== 'und') {
+    return normLang.slice(0, 3).toUpperCase();
+  }
+  const letters = String(track.label || '').replace(/[^a-zA-Z]/g, '');
+  if (letters.length >= 2) {
+    return letters.slice(0, 3).toUpperCase();
+  }
+  const idx = Number.isInteger(track.trackIndex) ? track.trackIndex : 0;
+  return `A${idx + 1}`;
+}
+
+export function formatAudioTrackMeta(track) {
+  if (!track) return '';
+  const parts = [];
+  let layout = track.channelLayout || '';
+  if (!layout && track.channels) {
+    if (track.channels === 8) layout = '7.1';
+    else if (track.channels === 6) layout = '5.1';
+    else if (track.channels === 2) layout = 'Stereo';
+    else if (track.channels === 1) layout = 'Mono';
+    else layout = `${track.channels}ch`;
+  }
+  if (layout) parts.push(layout);
+  if (track.codec) parts.push(String(track.codec).toUpperCase());
+  if (track.isOriginal) parts.push('Original');
+  if (track.isCommentary) parts.push('Commentary');
+  if (track.isAudioDescription) parts.push('Audio description');
+  if (track.isDefault) parts.push('Default');
+  return parts.join(' • ');
+}
+
+/**
+ * Selects the best audio track index on the client given available tracks and an optional
+ * user/series preference ({ language, label }), defaulting to the main English track when present.
+ */
+export function selectClientAudioTrackIndex(tracks, preference = {}) {
+  if (!Array.isArray(tracks) || tracks.length === 0) return null;
+  if (tracks.length === 1) return tracks[0].trackIndex ?? 0;
+
+  const prefLang = normalizeClientAudioLang(preference?.language || 'eng');
+  const prefLabel = String(preference?.label || '').trim().toLowerCase();
+
+  if (prefLabel) {
+    const exactMatch = tracks.find((t) => {
+      const lbl = String(t.label || '').trim().toLowerCase();
+      if (lbl !== prefLabel) return false;
+      if (prefLang === 'und') return true;
+      return normalizeClientAudioLang(t.language) === prefLang;
+    });
+    if (exactMatch && Number.isInteger(exactMatch.trackIndex)) {
+      return exactMatch.trackIndex;
+    }
+  }
+
+  const targetLangName = CLIENT_AUDIO_LANG_NAMES[prefLang] || '';
+  const trackMatchesLang = (t) => {
+    if (!t || prefLang === 'und') return false;
+    if (normalizeClientAudioLang(t.language) === prefLang) return true;
+    if (targetLangName) {
+      const hay = `${t.label || ''} ${t.title || ''}`.toLowerCase();
+      return new RegExp(`\\b${targetLangName}\\b`, 'i').test(hay);
+    }
+    return false;
+  };
+
+  const scoreTrack = (t, isLangMatch) => {
+    let score = 0;
+    if (isLangMatch) score += 1000;
+    if (!t.isCommentary) score += 200;
+    if (!t.isAudioDescription) score += 200;
+    if (t.isOriginal) score += 40;
+    if (!isLangMatch && t.isDefault) score += 60;
+    if (isLangMatch && t.isDefault) score += 15;
+    if (t.channels >= 6) score += 10;
+    else if (t.channels >= 2) score += 5;
+    return score;
+  };
+
+  const matching = tracks.filter(trackMatchesLang);
+  const pool = matching.length > 0 ? matching : tracks;
+  const isLangPool = matching.length > 0;
+
+  let best = pool[0];
+  let bestScore = scoreTrack(best, isLangPool);
+  for (let i = 1; i < pool.length; i++) {
+    const cand = pool[i];
+    const candScore = scoreTrack(cand, isLangPool);
+    if (
+      candScore > bestScore ||
+      (candScore === bestScore && (cand.trackIndex ?? i) < (best.trackIndex ?? 0))
+    ) {
+      best = cand;
+      bestScore = candScore;
+    }
+  }
+
+  return Number.isInteger(best?.trackIndex) && best.trackIndex >= 0 ? best.trackIndex : 0;
+}
+
 /**
  * Hybrid Monotonic Playback Clock for Smart TV resilience (Hisense VIDAA / Tizen / webOS).
  * Tracks `video.currentTime` natively whenever it advances, and smoothly extrapolates via
@@ -487,6 +725,13 @@ export class KodimiPlayer {
     this.qualityMenu = document.getElementById('player-quality-menu');
     this.fullscreenBtn = document.getElementById('player-fullscreen-btn');
     this.fullscreenIcon = document.getElementById('player-fullscreen-icon');
+    this.audioWrapper = document.getElementById('player-audio-wrapper');
+    this.audioBtn = document.getElementById('player-audio-btn');
+    this.audioLabel = document.getElementById('player-audio-label');
+    this.audioMenu = document.getElementById('player-audio-menu');
+    this.audioFocusGroup = document.getElementById('player-audio-focusgroup');
+    this.audioOptions = document.getElementById('player-audio-options');
+    this.srAnnouncer = document.getElementById('sr-announcer');
     this.subtitlesBtn = document.getElementById('player-subtitles-btn');
     this.subtitlesIcon = document.getElementById('player-subtitles-icon');
     this.subtitlesMenu = document.getElementById('player-subtitles-menu');
@@ -546,6 +791,10 @@ export class KodimiPlayer {
 
     this.currentVolume = 1;
     this.isMuted = false;
+    this.availableAudioTracks = [];
+    this.selectedAudioTrack = null;
+    this.preferredAudioPref = null;
+    this._audioBtnPointerDown = false;
     this.subtitlesEnabled = false;
     this.availableSubtitles = [];
     this.activeSubtitleId = 'off';
@@ -647,12 +896,71 @@ export class KodimiPlayer {
   }
 
   buildVodStreamUrl(quality, timeSec) {
+    const hasExplicitAudio = Number.isInteger(this.selectedAudioTrack) && this.selectedAudioTrack >= 0;
+    const desiredLang = !hasExplicitAudio ? this.getDesiredAudioLanguage(this.currentMedia) : '';
     return api.getStreamUrl(this.currentMedia.id, quality, timeSec, {
       codec: this.getEffectiveCodec(),
       sid: this.streamSessionId,
       av1: this.supportedCodecs.av1,
       hevc: this.supportedCodecs.hevc,
+      ...(hasExplicitAudio ? { audioTrack: this.selectedAudioTrack } : {}),
+      ...(desiredLang ? { audioLang: desiredLang } : {}),
     });
+  }
+
+  readAudioPrefForMedia(media) {
+    const scopeKey = getAudioPrefScopeKey(media);
+    if (!scopeKey) return null;
+    try {
+      const raw = this.readStorage('kodimi_audio_prefs', '{}');
+      const parsed = JSON.parse(raw || '{}');
+      const entry = parsed && typeof parsed === 'object' ? parsed[scopeKey] : null;
+      if (entry && (entry.language || entry.label)) {
+        return {
+          language: normalizeClientAudioLang(entry.language),
+          label: String(entry.label || ''),
+        };
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  saveAudioPrefForMedia(media, track) {
+    const scopeKey = getAudioPrefScopeKey(media);
+    if (!scopeKey || !track) return;
+    try {
+      const raw = this.readStorage('kodimi_audio_prefs', '{}');
+      const parsed = JSON.parse(raw || '{}');
+      const map = parsed && typeof parsed === 'object' ? parsed : {};
+      map[scopeKey] = {
+        language: normalizeClientAudioLang(track.language),
+        label: String(track.label || ''),
+        updatedAt: Date.now(),
+      };
+      const keys = Object.keys(map);
+      if (keys.length > 50) {
+        keys
+          .sort((a, b) => (map[a]?.updatedAt || 0) - (map[b]?.updatedAt || 0))
+          .slice(0, keys.length - 50)
+          .forEach((k) => delete map[k]);
+      }
+      this.writeStorage('kodimi_audio_prefs', JSON.stringify(map));
+    } catch (_) {}
+  }
+
+  getEffectiveAudioPreference(media = this.currentMedia, preserveSession = false) {
+    if (preserveSession && this.preferredAudioPref) {
+      return this.preferredAudioPref;
+    }
+    const saved = this.readAudioPrefForMedia(media);
+    if (saved) return saved;
+    return { language: 'eng', label: '' };
+  }
+
+  getDesiredAudioLanguage(media = this.currentMedia, preserveSession = false) {
+    const pref = this.getEffectiveAudioPreference(media, preserveSession);
+    const norm = normalizeClientAudioLang(pref?.language || 'eng');
+    return norm !== 'und' ? norm : 'eng';
   }
 
   initEvents() {
@@ -884,11 +1192,73 @@ export class KodimiPlayer {
     this.volumeSlider.addEventListener('input', (e) => this.setVolume(parseFloat(e.target.value)));
     this.volumeBtn.addEventListener('click', () => this.toggleMute());
 
+    // Audio Track Menu & Keyboard Support (native focusgroup + fallback)
+    if (this.audioBtn && this.audioMenu) {
+      this.audioBtn.addEventListener('pointerdown', () => {
+        this._audioBtnPointerDown = true;
+      });
+      this.audioBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const openedByPointer = this._audioBtnPointerDown;
+        this._audioBtnPointerDown = false;
+        const willOpen = !this.audioMenu.classList.contains('open');
+        this.setAudioMenuOpen(willOpen, { focusMenu: willOpen && !openedByPointer });
+      });
+      this.audioBtn.addEventListener('keydown', (e) => {
+        if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          e.stopPropagation();
+          this.setAudioMenuOpen(true, { focusMenu: true });
+        }
+      });
+      this.audioMenu.addEventListener('click', (e) => e.stopPropagation());
+      this.audioMenu.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          this.setAudioMenuOpen(false, { restoreFocus: true });
+        } else if (e.key === 'Tab') {
+          this.setAudioMenuOpen(false);
+        }
+      });
+
+      const hasNativeFocusgroup =
+        typeof HTMLElement !== 'undefined' && 'focusGroup' in HTMLElement.prototype;
+      if (!hasNativeFocusgroup && this.audioFocusGroup) {
+        if (typeof this.audioFocusGroup.setAttribute === 'function') {
+          this.audioFocusGroup.setAttribute('role', 'menu');
+        }
+        this.audioFocusGroup.addEventListener(
+          'keydown',
+          (e) => {
+            if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) return;
+            const items = Array.from(this.audioFocusGroup.querySelectorAll('.player-audio-option')).filter(
+              (item) => !item.disabled && (typeof item.getAttribute !== 'function' || item.getAttribute('aria-disabled') !== 'true')
+            );
+            if (items.length === 0) return;
+            const current = items.indexOf(document.activeElement);
+            let nextIdx = 0;
+            if (e.key === 'Home') nextIdx = 0;
+            else if (e.key === 'End') nextIdx = items.length - 1;
+            else if (current < 0) nextIdx = 0;
+            else nextIdx = (current + (e.key === 'ArrowUp' ? -1 : 1) + items.length) % items.length;
+            e.preventDefault();
+            e.stopPropagation();
+            if (typeof items[nextIdx].focus === 'function') {
+              items[nextIdx].focus({ preventScroll: true });
+            }
+          },
+          true
+        );
+      }
+    }
+
     // Subtitles Menu & Controls
     if (this.subtitlesBtn) {
       this.subtitlesBtn.addEventListener('click', (e) => {
         e.stopPropagation();
         if (this.qualityMenu) this.qualityMenu.classList.remove('open');
+        this.setAudioMenuOpen(false);
         this.subtitlesMenu.classList.toggle('open');
       });
     }
@@ -929,6 +1299,7 @@ export class KodimiPlayer {
     this.qualityBtn.addEventListener('click', (e) => {
       e.stopPropagation();
       if (this.subtitlesMenu) this.subtitlesMenu.classList.remove('open');
+      this.setAudioMenuOpen(false);
       this.qualityMenu.classList.toggle('open');
     });
     if (this.qualityMenu) {
@@ -938,6 +1309,20 @@ export class KodimiPlayer {
     document.addEventListener('click', () => {
       if (this.qualityMenu) this.qualityMenu.classList.remove('open');
       if (this.subtitlesMenu) this.subtitlesMenu.classList.remove('open');
+      this.setAudioMenuOpen(false);
+    });
+
+    document.addEventListener('focusin', (e) => {
+      if (
+        this.audioMenu &&
+        this.audioMenu.classList.contains('open') &&
+        this.audioWrapper &&
+        typeof this.audioWrapper.contains === 'function' &&
+        e.target &&
+        !this.audioWrapper.contains(e.target)
+      ) {
+        this.setAudioMenuOpen(false);
+      }
     });
 
     // Fullscreen
@@ -989,6 +1374,10 @@ export class KodimiPlayer {
     this.liveTranscodeQuality = null;
     this.currentMedia = media;
     this.streamSessionId = `sid_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    this.setAudioMenuOpen(false);
+    if (!preserveSession) {
+      this.preferredAudioPref = null;
+    }
 
     // Preserve user-selected VOD quality across autoplay episode transitions when compatible
     const preferDirectOnTv = this.isSmartTv && canDirectPlayNativeMp4(media);
@@ -1002,6 +1391,23 @@ export class KodimiPlayer {
       this.userSelectedQuality = null;
       this.selectedQuality = preferDirectOnTv ? 'direct' : 'original';
     }
+
+    const cachedAudioTracks =
+      Array.isArray(media?.audio_tracks) && media.audio_tracks.length > 0 ? media.audio_tracks : [];
+    if (cachedAudioTracks.length > 0) {
+      this.availableAudioTracks = cachedAudioTracks;
+      this.selectedAudioTrack = selectClientAudioTrackIndex(
+        cachedAudioTracks,
+        this.getEffectiveAudioPreference(media, preserveSession)
+      );
+      if (this.selectedQuality === 'direct' && cachedAudioTracks.length > 1 && this.selectedAudioTrack > 0) {
+        this.selectedQuality = 'original';
+      }
+    } else {
+      this.availableAudioTracks = [];
+      this.selectedAudioTrack = null;
+    }
+    this.updateAudioControlsVisibility();
 
     const startSec = Math.max(0, Number(initialTime) || 0);
 
@@ -1053,6 +1459,11 @@ export class KodimiPlayer {
     // Remove existing subtitle tracks
     this.clearSubtitleTracks();
 
+    // Fetch audio tracks if not already persisted on the media record
+    if (this.availableAudioTracks.length === 0 && media?.id) {
+      this.loadAudioTracks(media.id, { preserveSession });
+    }
+
     // Fetch and populate available subtitle tracks (auto-selecting preferred language on episode transitions)
     this.loadSubtitleTracks(media.id, { autoSelectPreferred: preserveSession });
 
@@ -1085,6 +1496,10 @@ export class KodimiPlayer {
     this.hideLiveError();
     this.isLive = true;
     this.liveTranscodeQuality = null;
+    this.availableAudioTracks = [];
+    this.selectedAudioTrack = null;
+    this.setAudioMenuOpen(false);
+    this.updateAudioControlsVisibility();
     this.liveUrlCandidates = Array.from(
       new Set([channel.streamUrl, ...(Array.isArray(channel.fallbackUrls) ? channel.fallbackUrls : [])].filter(Boolean))
     );
@@ -1396,12 +1811,24 @@ export class KodimiPlayer {
         console.log('[Live TV] HLS manifest parsed successfully with', this.hls?.levels?.length, 'levels');
         this.liveMediaErrorCount = 0;
         this.renderLiveQualityMenu();
+        this.syncLiveAudioTracks();
         this.hideLoader();
         this.hideLiveError();
         this.video.play().catch((err) => {
           console.warn('[Live TV] Autoplay prevented:', err.message);
         });
       });
+
+      if (window.Hls.Events.AUDIO_TRACKS_UPDATED) {
+        hls.on(window.Hls.Events.AUDIO_TRACKS_UPDATED, () => {
+          this.syncLiveAudioTracks();
+        });
+      }
+      if (window.Hls.Events.AUDIO_TRACK_SWITCHED) {
+        hls.on(window.Hls.Events.AUDIO_TRACK_SWITCHED, () => {
+          this.syncLiveAudioTracks();
+        });
+      }
 
       hls.on(window.Hls.Events.LEVEL_SWITCHED, (event, data) => {
         if (this.hls && this.hls.currentLevel === -1 && this.hls.levels && this.hls.levels[data.level]) {
@@ -1528,6 +1955,11 @@ export class KodimiPlayer {
     this.hasEstablishedPlayback = false;
     this.recoveryAttempts = 0;
     this.userSelectedQuality = null;
+    this.availableAudioTracks = [];
+    this.selectedAudioTrack = null;
+    this.preferredAudioPref = null;
+    this.setAudioMenuOpen(false);
+    this.updateAudioControlsVisibility();
     this.nextEpisode = null;
     this.upNextDismissedForId = null;
     this.streamSessionId = null;
@@ -1949,6 +2381,242 @@ export class KodimiPlayer {
     if (this.loader) {
       this.loader.style.display = 'none';
     }
+  }
+
+  setAudioMenuOpen(isOpen, options = {}) {
+    if (!this.audioMenu) return;
+    const open = Boolean(isOpen);
+    if (open) {
+      if (this.qualityMenu) this.qualityMenu.classList.remove('open');
+      if (this.subtitlesMenu) this.subtitlesMenu.classList.remove('open');
+      this.audioMenu.classList.add('open');
+      if (this.audioBtn && typeof this.audioBtn.setAttribute === 'function') {
+        this.audioBtn.setAttribute('aria-expanded', 'true');
+      }
+      this.onUserActivity();
+      if (options.focusMenu && this.audioOptions) {
+        const activeItem =
+          this.audioOptions.querySelector('.player-audio-option[aria-checked="true"]') ||
+          this.audioOptions.querySelector('.player-audio-option');
+        if (activeItem && typeof activeItem.focus === 'function') {
+          activeItem.focus({ preventScroll: true });
+        }
+      }
+    } else {
+      const wasOpen = this.audioMenu.classList.contains('open');
+      this.audioMenu.classList.remove('open');
+      if (this.audioBtn && typeof this.audioBtn.setAttribute === 'function') {
+        this.audioBtn.setAttribute('aria-expanded', 'false');
+      }
+      if (wasOpen && options.restoreFocus && this.audioBtn && typeof this.audioBtn.focus === 'function') {
+        this.audioBtn.focus({ preventScroll: true });
+      }
+    }
+  }
+
+  announceAudioStatus(message) {
+    if (!this.srAnnouncer || !message) return;
+    this.srAnnouncer.textContent = '';
+    setTimeout(() => {
+      if (this.srAnnouncer) {
+        this.srAnnouncer.textContent = message;
+      }
+    }, 30);
+  }
+
+  updateAudioControlsVisibility() {
+    const hasMultiple = Array.isArray(this.availableAudioTracks) && this.availableAudioTracks.length > 1;
+    if (this.audioWrapper) {
+      this.audioWrapper.style.display = hasMultiple ? 'block' : 'none';
+    }
+    if (!hasMultiple) {
+      this.setAudioMenuOpen(false);
+      return;
+    }
+
+    const activeTrack =
+      this.availableAudioTracks.find((t) => t.trackIndex === this.selectedAudioTrack) ||
+      this.availableAudioTracks[0];
+    if (this.audioLabel && activeTrack) {
+      this.audioLabel.textContent = formatAudioTrackShortCode(activeTrack);
+    }
+    this.renderAudioTracksList();
+  }
+
+  renderAudioTracksList() {
+    if (!this.audioOptions) return;
+
+    const activeIdx = Number.isInteger(this.selectedAudioTrack)
+      ? this.selectedAudioTrack
+      : (this.availableAudioTracks[0]?.trackIndex ?? 0);
+
+    let html = '';
+    this.availableAudioTracks.forEach((t) => {
+      const isSelected = t.trackIndex === activeIdx;
+      const safeLabel = escapePlayerHtml(t.label || `Audio ${t.trackIndex + 1}`);
+      const meta = formatAudioTrackMeta(t);
+      const safeMeta = meta ? escapePlayerHtml(meta) : '';
+      html += `
+        <button
+          type="button"
+          class="quality-option player-audio-option ${isSelected ? 'active' : ''}"
+          role="menuitemradio"
+          aria-checked="${isSelected ? 'true' : 'false'}"
+          data-audio-index="${t.trackIndex}"
+        >
+          <span class="player-audio-option-body">
+            <span class="player-audio-option-label">${safeLabel}</span>
+            ${safeMeta ? `<span class="player-audio-option-meta">${safeMeta}</span>` : ''}
+          </span>
+        </button>
+      `;
+    });
+
+    this.audioOptions.innerHTML = html;
+
+    this.audioOptions.querySelectorAll('.player-audio-option').forEach((opt) => {
+      opt.addEventListener('click', (e) => {
+        const idx = Number.parseInt(e.currentTarget.dataset.audioIndex, 10);
+        if (Number.isInteger(idx) && idx >= 0) {
+          this.setAudioTrack(idx, { restoreFocus: e.detail === 0 });
+        }
+      });
+    });
+  }
+
+  async loadAudioTracks(mediaId, options = {}) {
+    if (!mediaId || typeof api.getAudioTracks !== 'function') return;
+    try {
+      const res = await api.getAudioTracks(mediaId);
+      if (!this.currentMedia || this.currentMedia.id !== mediaId || this.isLive) return;
+
+      const tracks = Array.isArray(res?.tracks) ? res.tracks : [];
+      this.availableAudioTracks = tracks;
+      if (tracks.length > 0) {
+        this.currentMedia.audio_tracks = tracks;
+      }
+
+      if (tracks.length === 0) {
+        this.updateAudioControlsVisibility();
+        return;
+      }
+
+      const pref = this.getEffectiveAudioPreference(this.currentMedia, Boolean(options.preserveSession));
+      const desiredIdx = selectClientAudioTrackIndex(tracks, pref);
+      const serverExpectedIdx = selectClientAudioTrackIndex(tracks, {
+        language: this.getDesiredAudioLanguage(this.currentMedia, Boolean(options.preserveSession)),
+        label: '',
+      });
+
+      if (this.selectedAudioTrack === null) {
+        this.selectedAudioTrack = desiredIdx;
+      }
+      this.updateAudioControlsVisibility();
+
+      // If Smart TV direct raw started on a multi-audio MP4 whose preferred track isn't track 0,
+      // or an explicit label preference differs from the server's language-only match, switch cleanly.
+      const needsDirectSwitch =
+        this.selectedQuality === 'direct' && tracks.length > 1 && this.selectedAudioTrack > 0;
+      const needsLabelReload =
+        tracks.length > 1 && desiredIdx !== null && desiredIdx !== serverExpectedIdx && this.selectedAudioTrack === desiredIdx;
+
+      if (needsDirectSwitch || needsLabelReload) {
+        const cur = this.getEffectiveCurrentTime();
+        if (needsDirectSwitch) {
+          this.selectedQuality = 'original';
+          this.updateQualityBadgeLabel();
+          this.renderVodQualityMenu();
+        }
+        this.seekTimeOffset = cur;
+        const newUrl = this.buildVodStreamUrl(this.selectedQuality, cur);
+        this.loadVideoSource(newUrl, cur);
+      }
+    } catch (_) {
+      // Silently ignore probe failures; stream continues safely on default audio
+    }
+  }
+
+  syncLiveAudioTracks() {
+    if (!this.isLive || !this.hls || !Array.isArray(this.hls.audioTracks)) {
+      this.availableAudioTracks = [];
+      this.updateAudioControlsVisibility();
+      return;
+    }
+
+    const hlsTracks = this.hls.audioTracks;
+    if (hlsTracks.length <= 1) {
+      this.availableAudioTracks = [];
+      this.updateAudioControlsVisibility();
+      return;
+    }
+
+    this.availableAudioTracks = hlsTracks.map((t, idx) => ({
+      trackIndex: idx,
+      language: normalizeClientAudioLang(t.lang || 'und'),
+      label: t.name || t.lang || `Audio ${idx + 1}`,
+      title: t.name || '',
+      codec: '',
+      channels: 0,
+      channelLayout: '',
+      isDefault: Boolean(t.default),
+    }));
+    this.selectedAudioTrack =
+      Number.isInteger(this.hls.audioTrack) && this.hls.audioTrack >= 0 ? this.hls.audioTrack : 0;
+    this.updateAudioControlsVisibility();
+  }
+
+  setAudioTrack(trackIndex, options = {}) {
+    if (!this.currentMedia) return;
+    const targetIdx = Number.parseInt(trackIndex, 10);
+    if (!Number.isInteger(targetIdx) || targetIdx < 0) return;
+
+    const track = this.availableAudioTracks.find((t) => t.trackIndex === targetIdx);
+    if (!track) return;
+
+    if (this.isLive) {
+      if (this.hls && Array.isArray(this.hls.audioTracks) && this.hls.audioTracks[targetIdx]) {
+        this.hls.audioTrack = targetIdx;
+        this.selectedAudioTrack = targetIdx;
+        this.updateAudioControlsVisibility();
+        this.announceAudioStatus(`Audio switched to ${track.label}`);
+      }
+      this.setAudioMenuOpen(false, { restoreFocus: Boolean(options.restoreFocus) });
+      return;
+    }
+
+    const alreadySelected = this.selectedAudioTrack === targetIdx;
+    this.setAudioMenuOpen(false, { restoreFocus: Boolean(options.restoreFocus) });
+    if (alreadySelected) return;
+
+    this.cancelPendingTimers();
+    const currentTime = this.getEffectiveCurrentTime();
+    this.selectedAudioTrack = targetIdx;
+    this.preferredAudioPref = {
+      language: normalizeClientAudioLang(track.language),
+      label: String(track.label || ''),
+    };
+    this.saveAudioPrefForMedia(this.currentMedia, track);
+
+    // Raw byte-range passthrough cannot remap streams server-side; switch to Universal AAC Remux
+    if (this.selectedQuality === 'direct') {
+      this.selectedQuality = 'original';
+      if (this.userSelectedQuality === 'direct') {
+        this.userSelectedQuality = 'original';
+      }
+      this.updateQualityBadgeLabel();
+      this.renderVodQualityMenu();
+    }
+
+    this.isPendingSeek = false;
+    this.recoveryAttempts = 0;
+    this.hasRetriedCurrentLoad = false;
+    this.updateAudioControlsVisibility();
+    this.showLoader(`Switching audio to ${track.label}...`);
+    this.announceAudioStatus(`Audio switched to ${track.label}`);
+
+    this.seekTimeOffset = currentTime;
+    const newUrl = this.buildVodStreamUrl(this.selectedQuality, currentTime);
+    this.loadVideoSource(newUrl, currentTime);
   }
 
   async loadSubtitleTracks(mediaId, options = {}) {
@@ -2694,7 +3362,8 @@ export class KodimiPlayer {
     this.controlsTimeout = setTimeout(() => {
       const menuOpen =
         (this.qualityMenu && this.qualityMenu.classList.contains('open')) ||
-        (this.subtitlesMenu && this.subtitlesMenu.classList.contains('open'));
+        (this.subtitlesMenu && this.subtitlesMenu.classList.contains('open')) ||
+        (this.audioMenu && this.audioMenu.classList.contains('open'));
       if (!this.video.paused && !menuOpen) {
         this.overlayTop.classList.add('player-hidden');
         this.overlayBottom.classList.add('player-hidden');
@@ -2741,6 +3410,13 @@ export class KodimiPlayer {
         e.preventDefault();
         this.playNextEpisode();
       }
+    } else if ((key === 'a' || key === 'A') && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      if (this.availableAudioTracks.length > 1) {
+        e.preventDefault();
+        const willOpen = !(this.audioMenu && this.audioMenu.classList.contains('open'));
+        this.setAudioMenuOpen(willOpen, { focusMenu: willOpen, restoreFocus: !willOpen });
+        this.onUserActivity();
+      }
     } else if (key === 'c') {
       e.preventDefault();
       this.toggleSubtitles();
@@ -2756,13 +3432,16 @@ export class KodimiPlayer {
         this.dismissUpNext();
         return;
       }
+      const audioMenuOpen = Boolean(this.audioMenu && this.audioMenu.classList.contains('open'));
       const menuOpen =
+        audioMenuOpen ||
         (this.qualityMenu && this.qualityMenu.classList.contains('open')) ||
         (this.subtitlesMenu && this.subtitlesMenu.classList.contains('open'));
       if (menuOpen) {
         e.preventDefault();
         if (this.qualityMenu) this.qualityMenu.classList.remove('open');
         if (this.subtitlesMenu) this.subtitlesMenu.classList.remove('open');
+        if (audioMenuOpen) this.setAudioMenuOpen(false, { restoreFocus: true });
         return;
       }
       if (!document.fullscreenElement) {

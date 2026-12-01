@@ -21,7 +21,7 @@
   <script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js"></script>
 
   <!-- Custom Material Design Stylesheet -->
-  <link rel="stylesheet" href="/css/style.css?v=33" />
+  <link rel="stylesheet" href="/css/style.css?v=34" />
 </head>
 <body>
 
@@ -1025,6 +1025,29 @@
             <span class="material-symbols-outlined" id="player-autoplay-icon">playlist_play</span>
           </button>
 
+          <!-- Audio Track Dropdown (shown only when multiple audio tracks exist) -->
+          <div id="player-audio-wrapper" class="player-audio-wrapper" style="display: none;">
+            <button
+              type="button"
+              class="btn-tonal player-audio-btn"
+              id="player-audio-btn"
+              aria-haspopup="menu"
+              aria-expanded="false"
+              aria-controls="player-audio-menu"
+              title="Audio track (A)"
+            >
+              <span class="material-symbols-outlined" aria-hidden="true" style="font-size: 16px;">audiotrack</span>
+              <span class="visually-hidden">Audio track: </span>
+              <span id="player-audio-label">ENG</span>
+            </button>
+            <div class="quality-dropdown player-audio-dropdown" id="player-audio-menu">
+              <div class="player-menu-heading">Audio tracks</div>
+              <div id="player-audio-focusgroup" focusgroup="menu nomemory" aria-labelledby="player-audio-btn">
+                <div id="player-audio-options" role="group" aria-label="Available audio tracks"></div>
+              </div>
+            </div>
+          </div>
+
           <!-- Subtitles Dropdown -->
           <div style="position: relative;">
             <button class="icon-btn" id="player-subtitles-btn" title="Subtitles (C)">
@@ -1209,6 +1232,6 @@
   <div id="toast-region" class="toast-region" role="region" aria-label="Notifications"></div>
 
   <!-- Application Entrypoint Module -->
-  <script type="module" src="/js/app.js?v=33"></script>
+  <script type="module" src="/js/app.js?v=34"></script>
 </body>
 </html>

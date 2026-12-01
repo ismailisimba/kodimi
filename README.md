@@ -159,6 +159,7 @@ bash ./scripts/deploy_cloud_run.sh
 | `Space` / `K` | Play / Pause |
 | `Left Arrow` | Rewind 10 seconds |
 | `Right Arrow` | Fast Forward 10 seconds |
+| `A` | Open / Switch Audio Track (multi-audio titles) |
 | `C` | Cycle / Toggle Subtitles |
 | `M` | Mute / Unmute Audio |
 | `F` | Toggle Fullscreen |

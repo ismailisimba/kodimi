@@ -57,6 +57,23 @@ const CustomSubtitleSchema = new mongoose.Schema(
   { _id: false }
 );
 
+const AudioTrackSchema = new mongoose.Schema(
+  {
+    trackIndex: { type: Number, required: true },
+    language: { type: String, default: 'und' },
+    label: { type: String, required: true },
+    title: { type: String, default: '' },
+    codec: { type: String, default: '' },
+    channels: { type: Number, default: 0 },
+    channelLayout: { type: String, default: '' },
+    isDefault: { type: Boolean, default: false },
+    isOriginal: { type: Boolean, default: false },
+    isCommentary: { type: Boolean, default: false },
+    isAudioDescription: { type: Boolean, default: false },
+  },
+  { _id: false }
+);
+
 const MediaSchema = new mongoose.Schema({
   id: { type: String, required: true, unique: true, index: true },
   gcs_path: { type: String, required: true, unique: true, index: true },
@@ -79,6 +96,7 @@ const MediaSchema = new mongoose.Schema({
   resolution: String,
   video_codec: String,
   audio_codec: String,
+  audio_tracks: { type: [AudioTrackSchema], default: undefined },
   custom_subtitles: { type: [CustomSubtitleSchema], default: [] },
   is_adult: { type: Boolean, default: false },
   gcs_created_at: { type: Date, index: true },
@@ -590,12 +608,17 @@ export const mediaDB = {
       resolvedGcsCreated ||
       new Date();
 
+    const resolvedAudioTracks = Array.isArray(item.audio_tracks)
+      ? item.audio_tracks
+      : (Array.isArray(existing?.audio_tracks) ? existing.audio_tracks : undefined);
+
     const docData = {
       ...(existing || {}),
       ...item,
       series_plot: item.series_plot || existing?.series_plot || undefined,
       duration: item.duration > 0 ? item.duration : (existing?.duration || 0),
       bitrate_kbps: item.bitrate_kbps > 0 ? item.bitrate_kbps : (existing?.bitrate_kbps || 0),
+      ...(resolvedAudioTracks ? { audio_tracks: resolvedAudioTracks } : {}),
       custom_subtitles: Array.isArray(item.custom_subtitles)
         ? item.custom_subtitles
         : (existing?.custom_subtitles || []),

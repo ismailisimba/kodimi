@@ -287,7 +287,7 @@ export const api = {
       method: 'DELETE',
     }),
 
-  // Stream URL Generator with auth token, vault pin, codec negotiation & session ID
+  // Stream URL Generator with auth token, vault pin, codec negotiation, audio track & session ID
   getStreamUrl: (id, quality = 'original', time = 0, opts = {}) => {
     const token = authState.getToken();
     const pin = profileState.isOwner() ? vaultState.getPin() : null;
@@ -295,15 +295,18 @@ export const api = {
     const sidParam = opts.sid ? `&sid=${encodeURIComponent(opts.sid)}` : '';
     const codecParam = opts.codec ? `&codec=${encodeURIComponent(opts.codec)}` : '';
     const capParam = `${opts.av1 ? '&av1=1' : ''}${opts.hevc ? '&hevc=1' : ''}`;
+    const hasExplicitAudio = Number.isInteger(opts.audioTrack) && opts.audioTrack >= 0;
+    const audioParam = hasExplicitAudio ? `&audio=${opts.audioTrack}` : '';
+    const audioLangParam = !hasExplicitAudio && opts.audioLang ? `&audioLang=${encodeURIComponent(opts.audioLang)}` : '';
     const roundedTime = Math.max(0, Number(time || 0)).toFixed(2);
 
     if (quality === 'direct') {
       return `${API_BASE}/stream/${id}?direct=true&time=${roundedTime}&token=${encodeURIComponent(token || '')}${pinParam}${sidParam}`;
     }
     if (quality === 'original') {
-      return `${API_BASE}/stream/${id}?time=${roundedTime}&token=${encodeURIComponent(token || '')}${pinParam}${sidParam}`;
+      return `${API_BASE}/stream/${id}?time=${roundedTime}${audioParam}${audioLangParam}&token=${encodeURIComponent(token || '')}${pinParam}${sidParam}`;
     }
-    return `${API_BASE}/stream/${id}/transcode?quality=${encodeURIComponent(quality)}&time=${roundedTime}${codecParam}${capParam}${sidParam}&token=${encodeURIComponent(token || '')}${pinParam}`;
+    return `${API_BASE}/stream/${id}/transcode?quality=${encodeURIComponent(quality)}&time=${roundedTime}${codecParam}${capParam}${audioParam}${audioLangParam}${sidParam}&token=${encodeURIComponent(token || '')}${pinParam}`;
   },
 
   // Subtitle URL Generator
@@ -368,7 +371,8 @@ export const api = {
     return `${API_BASE}/iptv/transcode?url=${encodeURIComponent(streamUrl)}&quality=${encodeURIComponent(quality)}${chParam}&token=${encodeURIComponent(token)}`;
   },
 
-  // Subtitle Tracks Probe
+  // Audio & Subtitle Tracks Probes
+  getAudioTracks: (id) => request(`/stream/${id}/audio/tracks`),
   getSubtitleTracks: (id) => request(`/stream/${id}/subtitles/tracks`),
 
   // Profiles (Owner CRUD), Reset Requests (Owner Inbox) & Watchlist (Self-isolated)

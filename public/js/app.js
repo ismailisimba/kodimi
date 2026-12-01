@@ -2,8 +2,8 @@
  * Kodimi Main Application Controller
  * Enhanced with Private Vault (PIN-protected), Material Design 3, & Multi-Resolution Player
  */
-import { api, authState, vaultState, profileState } from './api.js?v=33';
-import KodimiPlayer from './player.js?v=33';
+import { api, authState, vaultState, profileState } from './api.js?v=34';
+import KodimiPlayer from './player.js?v=34';
 import {
   renderHeroBanner,
   renderMediaCard,
@@ -21,7 +21,7 @@ import {
   collapseGroupedMedia,
   sortMoviesList,
   escapeHtml,
-} from './components.js?v=33';
+} from './components.js?v=34';
 
 // Feature-detect native Popover API and load polyfill only when missing
 if (typeof HTMLElement !== 'undefined' && !Object.hasOwn(HTMLElement.prototype, 'popover')) {

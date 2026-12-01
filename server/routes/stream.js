@@ -5,7 +5,10 @@ import {
   streamOriginalRemux,
   streamTranscodedVideo,
   streamSubtitles,
+  getAudioTracks,
   getSubtitleTracks,
+  selectPreferredAudioTrackIndex,
+  parseAudioTrackParam,
   saveCustomSubtitle,
   deleteCustomSubtitle,
   RESOLUTION_PROFILES,
@@ -48,12 +51,20 @@ router.get('/:id', requireAuth, async (req, res) => {
   const startTime = parseFloat(req.query.time || '0');
   const direct = req.query.direct === 'true';
   const sessionId = resolveSessionKey(req, item.id);
+  const audioTrackIndex = parseAudioTrackParam(req.query.audio);
+  const preferredAudioLang = req.query.audioLang ? String(req.query.audioLang) : 'eng';
 
   try {
-    if (direct) {
+    // Raw byte-range passthrough cannot remap non-default audio streams; use AAC remux if a non-zero audio track is requested
+    if (direct && (audioTrackIndex === null || audioTrackIndex === 0)) {
       await streamOriginalDirect(item.gcs_path, req, res);
     } else {
-      await streamOriginalRemux(item.gcs_path, startTime, req, res, { item, sessionId });
+      await streamOriginalRemux(item.gcs_path, startTime, req, res, {
+        item,
+        sessionId,
+        audioTrackIndex,
+        preferredAudioLang,
+      });
     }
   } catch (err) {
     console.error(`[Stream Error - ${item.title}]:`, err.message);
@@ -64,7 +75,7 @@ router.get('/:id', requireAuth, async (req, res) => {
 /**
  * On-Demand FFMPEG Low-Bandwidth Streaming (144p, 240p, 360p, 480p, 720p, 1080p-low, 1080p).
  * Supports AV1 (libsvtav1), HEVC (libx265), and tuned H.264 with smart passthrough.
- * Query params: ?quality=720p&time=0&codec=av1&sid=...
+ * Query params: ?quality=720p&time=0&codec=av1&audio=2&sid=...
  */
 router.get('/:id/transcode', requireAuth, async (req, res) => {
   const item = await getMediaItemFresh(req.params.id);
@@ -80,9 +91,16 @@ router.get('/:id/transcode', requireAuth, async (req, res) => {
   const startTime = parseFloat(req.query.time || '0');
   const codec = req.query.codec || 'h264';
   const sessionId = resolveSessionKey(req, item.id);
+  const audioTrackIndex = parseAudioTrackParam(req.query.audio);
+  const preferredAudioLang = req.query.audioLang ? String(req.query.audioLang) : 'eng';
 
   if (quality === 'original') {
-    return streamOriginalRemux(item.gcs_path, startTime, req, res, { item, sessionId });
+    return streamOriginalRemux(item.gcs_path, startTime, req, res, {
+      item,
+      sessionId,
+      audioTrackIndex,
+      preferredAudioLang,
+    });
   }
 
   if (!RESOLUTION_PROFILES[quality]) {
@@ -94,6 +112,8 @@ router.get('/:id/transcode', requireAuth, async (req, res) => {
       item,
       codec,
       sessionId,
+      audioTrackIndex,
+      preferredAudioLang,
       clientSupportsHevc: req.query.hevc === '1' || codec === 'hevc',
       clientSupportsAv1: req.query.av1 === '1' || codec === 'av1',
     });
@@ -101,6 +121,26 @@ router.get('/:id/transcode', requireAuth, async (req, res) => {
     console.error(`[Transcode Stream Error]:`, err.message);
     if (!res.headersSent) res.status(500).send('Transcoding error');
   }
+});
+
+/**
+ * Audio Tracks List Endpoint.
+ * Returns array of available embedded audio streams and smart preferred defaultTrackIndex.
+ */
+router.get('/:id/audio/tracks', requireAuth, async (req, res) => {
+  const item = await getMediaItemFresh(req.params.id);
+  if (!item) {
+    return res.status(404).json({ error: 'Media not found' });
+  }
+
+  if (item.is_adult && !isVaultAuthorized(req)) {
+    return res.status(403).json({ error: 'Vault PIN required' });
+  }
+
+  const preferredLang = req.query.lang ? String(req.query.lang) : 'eng';
+  const tracks = await getAudioTracks(item.id, item.gcs_path);
+  const defaultTrackIndex = selectPreferredAudioTrackIndex(tracks, preferredLang);
+  res.json({ tracks, defaultTrackIndex });
 });
 
 /**

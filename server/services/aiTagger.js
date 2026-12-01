@@ -288,13 +288,36 @@ export function extractJsonObject(rawText) {
   throw new Error('Unterminated JSON object in AI response');
 }
 
+const AI_TAGGER_MODEL_COOLDOWN_MS = Number(process.env.GEMINI_MODEL_COOLDOWN_MS ?? 5 * 60 * 1000);
+const aiTaggerModelCooldownUntil = new Map();
+
+export function _resetAiTaggerCooldownsForTests() {
+  aiTaggerModelCooldownUntil.clear();
+}
+
+export function buildMetadataFallbackChain(primaryModel = process.env.GEMINI_MODEL || 'gemini-3.8-flash') {
+  const primary = String(primaryModel || 'gemini-3.8-flash').trim();
+  const envFallbacks = String(process.env.GEMINI_FALLBACK_MODELS || '')
+    .split(',')
+    .map((m) => m.trim())
+    .filter(Boolean);
+  const defaults = envFallbacks.length
+    ? envFallbacks
+    : ['gemini-2.5-flash', 'gemini-3.5-flash-lite', 'gemini-2.5-pro', 'gemini-4-hydrogen'];
+  return [...new Set([primary, ...defaults].filter(Boolean))];
+}
+
 function isRetryableGeminiError(err) {
   const msg = String(err?.message || err || '');
-  const status = err?.status || err?.code;
-  if (status === 429 || status === 500 || status === 502 || status === 503 || status === 504) {
+  const status = Number(err?.status || err?.code || 0);
+  if ([400, 401, 402, 403, 404].includes(status) || /prepayment credits are depleted|billing/i.test(msg)) {
+    return false;
+  }
+  const isTimeout = ['AbortError', 'TimeoutError'].includes(err?.name) || /DEADLINE_EXCEEDED|ETIMEDOUT|aborted|timed out/i.test(msg);
+  if (status === 429 || status === 500 || status === 502 || status === 503 || status === 504 || isTimeout) {
     return true;
   }
-  return /\b(429|500|502|503|504|RESOURCE_EXHAUSTED|UNAVAILABLE|DEADLINE_EXCEEDED|ECONNRESET|ETIMEDOUT|fetch failed)\b/i.test(msg);
+  return /\b(429|500|502|503|504|RESOURCE_EXHAUSTED|UNAVAILABLE|DEADLINE_EXCEEDED|ECONNRESET|ETIMEDOUT|fetch failed)\b|high demand|overloaded/i.test(msg);
 }
 
 function isUnsupportedStructuredGroundingError(err) {
@@ -340,51 +363,60 @@ function choosePreferredSeriesName(candidate, existingCanonical) {
   return existingCanonical;
 }
 
-async function generateGroundedMetadataJson(client, prompt) {
-  const maxAttempts = 3;
-  let useStructuredSchema = true;
+export async function generateGroundedMetadataJson(client, prompt) {
+  const chain = buildMetadataFallbackChain(process.env.GEMINI_MODEL || 'gemini-3.8-flash');
+  const now = Date.now();
+  const orderedModels = [
+    ...chain.filter((m) => now >= (aiTaggerModelCooldownUntil.get(m) || 0)),
+    ...chain.filter((m) => now < (aiTaggerModelCooldownUntil.get(m) || 0)),
+  ];
+
   let lastError = null;
 
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    try {
-      const interactionParams = {
-        model: 'gemini-3.8-flash',
-        input: prompt,
-        tools: [{ type: 'google_search' }],
-        generation_config: {
-          thinking_level: 'low',
-        },
-        store: false,
-      };
+  for (const model of orderedModels) {
+    let useStructuredSchema = true;
 
-      if (useStructuredSchema) {
-        interactionParams.response_format = {
-          type: 'text',
-          mime_type: 'application/json',
-          schema: MEDIA_METADATA_JSON_SCHEMA,
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      try {
+        const interactionParams = {
+          model,
+          input: prompt,
+          tools: [{ type: 'google_search' }],
+          generation_config: {
+            thinking_level: 'low',
+          },
+          store: false,
         };
-      }
 
-      const interaction = await client.interactions.create(interactionParams);
-      const rawText = extractInteractionText(interaction);
-      return extractJsonObject(rawText);
-    } catch (err) {
-      lastError = err;
-      if (useStructuredSchema && isUnsupportedStructuredGroundingError(err)) {
-        useStructuredSchema = false;
-        attempt--; // Retry immediately without structured schema constraint while keeping Google Search grounding
-        continue;
+        if (useStructuredSchema) {
+          interactionParams.response_format = {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: MEDIA_METADATA_JSON_SCHEMA,
+          };
+        }
+
+        const interaction = await client.interactions.create(interactionParams, { maxRetries: 0 });
+        const rawText = extractInteractionText(interaction);
+        aiTaggerModelCooldownUntil.delete(model);
+        return extractJsonObject(rawText);
+      } catch (err) {
+        lastError = err;
+        if (useStructuredSchema && isUnsupportedStructuredGroundingError(err)) {
+          useStructuredSchema = false;
+          continue; // Retry immediately on same model without structured schema constraint while keeping Google Search grounding
+        }
+        if (isRetryableGeminiError(err)) {
+          aiTaggerModelCooldownUntil.set(model, Date.now() + AI_TAGGER_MODEL_COOLDOWN_MS);
+          console.warn(`[AI] Model ${model} hit transient error (${err?.status || err?.message?.slice(0, 80)}); failing over to next model.`);
+          break; // Immediately fail over to next healthy model in chain
+        }
+        throw err;
       }
-      if (attempt < maxAttempts && isRetryableGeminiError(err)) {
-        const backoffMs = 1500 * Math.pow(2, attempt - 1);
-        await new Promise((r) => setTimeout(r, backoffMs));
-        continue;
-      }
-      throw err;
     }
   }
 
-  throw lastError || new Error('Gemini metadata enrichment failed');
+  throw lastError || new Error('Gemini metadata enrichment failed across all fallback models');
 }
 
 /**

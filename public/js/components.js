@@ -833,7 +833,34 @@ export function renderSeriesModalContent(seriesData, activeSeason = 1, options =
           <span class="chip">${totalItems} ${isPlaylist ? (totalItems === 1 ? 'Video' : 'Videos') : (totalItems === 1 ? 'Episode' : 'Episodes')}</span>
           ${isPlaylist ? `<span class="chip chip-outline">Autoplay Enabled</span>` : ''}
         </div>
-        <h1 class="series-title">${escapeHtml(series.title || series.series_name)}</h1>
+        <div class="series-title-row">
+          <h1 class="series-title">${escapeHtml(series.title || series.series_name)}</h1>
+          ${isOwner ? `
+            <button type="button" class="icon-btn rename-icon-btn" id="series-rename-toggle-btn" title="Rename collection" aria-label="Rename collection">
+              <span class="material-symbols-outlined" aria-hidden="true">edit</span>
+            </button>
+          ` : ''}
+        </div>
+        ${isOwner ? `
+          <form id="series-rename-form" class="fix-match-bar" data-series-name="${escapeHtml(canonicalSeriesName)}" style="display: none; margin: 10px 0 12px; max-width: 680px;">
+            <label for="series-rename-input" class="visually-hidden">New collection title</label>
+            <input
+              type="text"
+              id="series-rename-input"
+              class="fix-match-input"
+              maxlength="200"
+              value="${escapeHtml(canonicalSeriesName)}"
+              placeholder="Enter new title"
+              required
+            />
+            <button type="submit" class="btn-filled" id="series-rename-save-btn" style="padding: 8px 16px; font-size: 13px; white-space: nowrap;">
+              <span>Save</span>
+            </button>
+            <button type="button" class="btn-tonal" id="series-rename-cancel-btn" style="padding: 8px 14px; font-size: 13px; white-space: nowrap;">
+              <span>Cancel</span>
+            </button>
+          </form>
+        ` : ''}
         <p class="series-plot">${escapeHtml(series.series_plot || series.plot || (isPlaylist ? 'Watch all playlist videos continuously with autoplay.' : 'Browse all seasons and episodes below.'))}</p>
         <div class="series-actions">
           ${episodes[0] ? `

@@ -99,6 +99,7 @@ const MediaSchema = new mongoose.Schema({
   audio_tracks: { type: [AudioTrackSchema], default: undefined },
   custom_subtitles: { type: [CustomSubtitleSchema], default: [] },
   is_adult: { type: Boolean, default: false },
+  vault_override: { type: String, enum: ['public', 'vault', null], default: null },
   gcs_created_at: { type: Date, index: true },
   created_at: { type: Date, default: Date.now },
   updated_at: { type: Date, default: Date.now },
@@ -252,6 +253,17 @@ function isGenericFallbackPlot(text) {
   return isPlaceholderOrGenericPlot(text);
 }
 
+/**
+ * Determines whether a currently non-adult catalog record should be auto-vaulted
+ * during cache refresh. Explicitly respects Owner manual overrides (`vault_override === 'public'`).
+ */
+export function shouldAutoVaultRecord(record) {
+  if (!record || record.is_adult) return false;
+  if (record.vault_override === 'public') return false;
+  const check = heuristicParseFilename(record.filename || record.gcs_path || '');
+  return Boolean(check.is_adult);
+}
+
 export async function ensureMediaCacheFresh(force = false) {
   const now = Date.now();
   if (!force && now - lastMediaRefreshTime < 4000 && mediaCache.size > 0) {
@@ -312,28 +324,25 @@ async function refreshCache() {
     mediaCache.clear();
     const autoVaultOps = [];
     allMedia.forEach((m) => {
-      if (!m.is_adult) {
-        const check = heuristicParseFilename(m.filename || m.gcs_path || '');
-        if (check.is_adult) {
-          m.is_adult = true;
-          m.genres = ['Adult'];
-          m.tags = ['Private', '18+'];
-          m.plot = 'Private Media content.';
-          autoVaultOps.push({
-            updateOne: {
-              filter: { id: m.id },
-              update: {
-                $set: {
-                  is_adult: true,
-                  genres: ['Adult'],
-                  tags: ['Private', '18+'],
-                  plot: 'Private Media content.',
-                  updated_at: new Date(),
-                },
+      if (shouldAutoVaultRecord(m)) {
+        m.is_adult = true;
+        m.genres = ['Adult'];
+        m.tags = ['Private', '18+'];
+        m.plot = 'Private Media content.';
+        autoVaultOps.push({
+          updateOne: {
+            filter: { id: m.id },
+            update: {
+              $set: {
+                is_adult: true,
+                genres: ['Adult'],
+                tags: ['Private', '18+'],
+                plot: 'Private Media content.',
+                updated_at: new Date(),
               },
             },
-          });
-        }
+          },
+        });
       }
       mediaCache.set(m.id, m);
     });
@@ -555,7 +564,9 @@ export const mediaDB = {
         const inSeries = m.series_name?.toLowerCase().includes(q);
         const inPlot = m.plot?.toLowerCase().includes(q) || m.series_plot?.toLowerCase().includes(q);
         const inTags = m.tags?.some((t) => t.toLowerCase().includes(q));
-        return inTitle || inSeries || inPlot || inTags;
+        const inFilename = m.filename?.toLowerCase().includes(q);
+        const inGcsPath = m.gcs_path?.toLowerCase().includes(q);
+        return inTitle || inSeries || inPlot || inTags || inFilename || inGcsPath;
       });
     }
 
@@ -593,10 +604,19 @@ export const mediaDB = {
 
   upsert: async (item, allowVaultExit = false) => {
     const existing = mediaCache.get(item.id) || (item.gcs_path ? mediaDB.getByGcsPath(item.gcs_path) : null);
+    const effectiveVaultOverride =
+      item.vault_override !== undefined ? item.vault_override : (existing?.vault_override ?? null);
     const heuristicCheck = heuristicParseFilename(item.filename || item.gcs_path || '');
-    const enforcedAdult = allowVaultExit
-      ? Boolean(item.is_adult)
-      : (heuristicCheck.is_adult ? true : Boolean(item.is_adult));
+    let enforcedAdult;
+    if (allowVaultExit) {
+      enforcedAdult = Boolean(item.is_adult);
+    } else if (effectiveVaultOverride === 'public') {
+      enforcedAdult = false;
+    } else if (effectiveVaultOverride === 'vault') {
+      enforcedAdult = true;
+    } else {
+      enforcedAdult = heuristicCheck.is_adult ? true : Boolean(item.is_adult);
+    }
 
     const resolvedGcsCreated =
       toValidDate(item.gcs_created_at) ||
@@ -623,6 +643,7 @@ export const mediaDB = {
         ? item.custom_subtitles
         : (existing?.custom_subtitles || []),
       is_adult: enforcedAdult,
+      vault_override: effectiveVaultOverride,
       gcs_created_at: resolvedGcsCreated,
       created_at: resolvedCreated,
       updated_at: new Date(),
@@ -652,6 +673,79 @@ export const mediaDB = {
     if (mongoose.connection.readyState === 1) {
       await MediaModel.deleteOne({ id }).catch((err) => console.error('[DB Delete Error]:', err.message));
     }
+  },
+
+  rename: async (id, newTitle) => {
+    const existing = mediaCache.get(id);
+    if (!existing) return null;
+
+    const cleanTitle = String(newTitle ?? '')
+      .replace(/[\r\n\t\0]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 200);
+    if (!cleanTitle) {
+      throw new Error('Title cannot be empty');
+    }
+
+    const nextOverride =
+      existing.vault_override ?? (existing.is_adult ? 'vault' : 'public');
+
+    return mediaDB.upsert(
+      {
+        ...existing,
+        title: cleanTitle,
+        is_adult: Boolean(existing.is_adult),
+        vault_override: nextOverride,
+      },
+      true
+    );
+  },
+
+  renameSeries: async (seriesName, newSeriesName, isAdult = false) => {
+    const cleanNewName = String(newSeriesName ?? '')
+      .replace(/[\r\n\t\0]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 200);
+    if (!cleanNewName) {
+      throw new Error('Series title cannot be empty');
+    }
+
+    const items = mediaDB.findSeriesItems(seriesName, isAdult);
+    if (items.length === 0) return null;
+
+    const oldNameEscaped = String(items[0]?.series_name || seriesName || '')
+      .trim()
+      .replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const oldPrefixRe = oldNameEscaped ? new RegExp(`^${oldNameEscaped}(?=\\s*(?:[-–—:]|\\bS\\d+E\\d+|$))`, 'i') : null;
+
+    const updatedItems = [];
+    for (const ep of items) {
+      let nextTitle = ep.title || cleanNewName;
+      if (oldPrefixRe && oldPrefixRe.test(nextTitle)) {
+        nextTitle = nextTitle.replace(oldPrefixRe, cleanNewName);
+      }
+      const nextOverride =
+        ep.vault_override ?? (ep.is_adult ? 'vault' : 'public');
+      const updated = await mediaDB.upsert(
+        {
+          ...ep,
+          series_name: cleanNewName,
+          title: nextTitle,
+          is_adult: Boolean(ep.is_adult),
+          vault_override: nextOverride,
+        },
+        true
+      );
+      if (updated) updatedItems.push(updated);
+    }
+
+    return {
+      seriesName: cleanNewName,
+      updatedCount: updatedItems.length,
+      items: updatedItems,
+    };
   },
 
   updateCategory: async (id, category) => {

@@ -216,6 +216,18 @@ export const api = {
       body: JSON.stringify({ ...payload, ...(adult ? { adult: true } : {}) }),
     }),
 
+  renameMedia: (id, title) =>
+    request(`/media/${id}/title`, {
+      method: 'PATCH',
+      body: JSON.stringify({ title }),
+    }),
+
+  renameSeries: (seriesName, title, adult = false) =>
+    request(`/media/series/${encodeURIComponent(seriesName)}/title`, {
+      method: 'PATCH',
+      body: JSON.stringify({ title, ...(adult ? { adult: true } : {}) }),
+    }),
+
   retagInaccurate: (options = {}) =>
     request('/media/retag-inaccurate', {
       method: 'POST',

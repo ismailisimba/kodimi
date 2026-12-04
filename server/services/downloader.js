@@ -42,6 +42,130 @@ const PUBLIC_TRACKERS = [
 const activeJobs = new Map();
 let keepaliveActive = false;
 
+// Serialized reservation table preventing concurrent direct downloads or browser uploads
+// from colliding on identical basenames (e.g. multiple "vid_720p.mp4" links).
+const reservedGcsPaths = new Map(); // gcsPath -> { jobId, expiresAt }
+let gcsAllocationLock = Promise.resolve();
+
+export function releaseReservedGcsPath(gcsPath, jobId = null) {
+  if (!gcsPath) return;
+  const entry = reservedGcsPaths.get(gcsPath);
+  if (entry && (!jobId || entry.jobId === jobId)) {
+    reservedGcsPaths.delete(gcsPath);
+  }
+}
+
+export function _resetGcsReservationsForTests() {
+  reservedGcsPaths.clear();
+  gcsAllocationLock = Promise.resolve();
+}
+
+function sanitizeDirectFilename(rawName) {
+  let clean = path
+    .basename(String(rawName || '').split('?')[0].split('#')[0])
+    .replace(/[\r\n\0<>:"/\\|?*]+/g, '_')
+    .trim();
+  if (!clean || clean === '.' || clean === '..') {
+    clean = `download-${Date.now()}.mp4`;
+  }
+  if (!path.extname(clean)) {
+    clean += '.mp4';
+  }
+  return clean;
+}
+
+/**
+ * Allocates a collision-free GCS object path for direct HTTP/HTTPS downloads and browser uploads.
+ * Checks in-memory reservations, activeJobs, persisted MongoDB active downloads, existing mediaDB
+ * records, and authoritative GCS bucket existence under a serialized async lock.
+ */
+export async function allocateUniqueGcsPath(preferredFilename, options = {}) {
+  const {
+    jobId = crypto.randomUUID(),
+    excludeJobId = jobId,
+    reusePath = null,
+    reservationTtlMs = 6 * 60 * 60 * 1000,
+    checkGcsExists = fileExists,
+    checkMediaExists = (p) => Boolean(mediaDB.getByGcsPath(p)),
+    getActiveDownloadPaths = async (skipId) => {
+      const taken = new Set();
+      for (const [jid, j] of activeJobs.entries()) {
+        if (jid !== skipId && j?.gcs_path) taken.add(j.gcs_path);
+      }
+      try {
+        const persisted = await downloadsDB.getAllAsync();
+        for (const d of persisted) {
+          if (
+            d &&
+            d.id !== skipId &&
+            d.gcs_path &&
+            ['downloading', 'uploading', 'queued', 'paused'].includes(d.status)
+          ) {
+            taken.add(d.gcs_path);
+          }
+        }
+      } catch (_) {}
+      return taken;
+    },
+  } = options;
+
+  const task = async () => {
+    const now = Date.now();
+    for (const [k, entry] of reservedGcsPaths.entries()) {
+      if (entry.expiresAt <= now) {
+        reservedGcsPaths.delete(k);
+      }
+    }
+
+    const activeSet = await getActiveDownloadPaths(excludeJobId);
+
+    const isTaken = async (candidate) => {
+      const reserved = reservedGcsPaths.get(candidate);
+      if (reserved && reserved.expiresAt > Date.now() && reserved.jobId !== excludeJobId) {
+        return true;
+      }
+      if (activeSet.has(candidate)) return true;
+      if (await checkMediaExists(candidate)) return true;
+      if (await checkGcsExists(candidate)) return true;
+      return false;
+    };
+
+    const claim = (candidate) => {
+      reservedGcsPaths.set(candidate, { jobId, expiresAt: Date.now() + reservationTtlMs });
+      return candidate;
+    };
+
+    if (reusePath) {
+      const cleanReuse = sanitizeDirectFilename(reusePath);
+      if (!(await isTaken(cleanReuse))) {
+        return claim(cleanReuse);
+      }
+    }
+
+    const cleanBase = sanitizeDirectFilename(preferredFilename);
+    const ext = path.extname(cleanBase) || '.mp4';
+    const stem = cleanBase.slice(0, -ext.length) || `download-${Date.now()}`;
+
+    if (!(await isTaken(cleanBase))) {
+      return claim(cleanBase);
+    }
+
+    for (let n = 2; n <= 999; n++) {
+      const candidate = `${stem}-${n}${ext}`;
+      if (!(await isTaken(candidate))) {
+        return claim(candidate);
+      }
+    }
+
+    const fallback = `${stem}-${Date.now().toString(36)}-${crypto.randomBytes(2).toString('hex')}${ext}`;
+    return claim(fallback);
+  };
+
+  const run = gcsAllocationLock.then(task, task);
+  gcsAllocationLock = run.then(() => undefined, () => undefined);
+  return run;
+}
+
 export function hasActiveDownloads() {
   return activeJobs.size > 0;
 }
@@ -296,8 +420,8 @@ export async function startTorrentFromBuffer(buffer, originalFilename = '', opti
 /**
  * Registers an in-flight direct file upload in the active jobs database.
  */
-export function registerDirectUpload(filename, size = 0, category = '') {
-  const id = crypto.randomUUID();
+export function registerDirectUpload(filename, size = 0, category = '', explicitId = null) {
+  const id = explicitId || crypto.randomUUID();
   const downloadRecord = {
     id,
     name: filename,
@@ -377,6 +501,8 @@ export async function completeDirectUpload(id, filename, size = 0, category = ''
   } catch (err) {
     console.error(`[Catalog] Failed to auto-index uploaded file ${filename}:`, err.message);
     throw err;
+  } finally {
+    releaseReservedGcsPath(filename, id);
   }
 }
 
@@ -875,22 +1001,36 @@ async function processTorrentDownload(id, torrentSource, customName, category = 
 
 /**
  * Handles direct HTTP/HTTPS link download straight into GCS.
+ * Allocates a unique GCS filename before opening the write stream so concurrent or repeated
+ * generic filenames (e.g. multiple "vid_720p.mp4" links) never overwrite one another.
  */
 async function processDirectDownload(id, url, customName, category = '') {
   try {
-    const headResponse = await axios.head(url, { timeout: 15000 }).catch(() => null);
-    const totalBytes = headResponse ? parseInt(headResponse.headers['content-length'] || '0', 10) : 0;
-    
-    let filename = customName;
-    if (!filename) {
+    const existingJob = activeJobs.get(id) || downloadsDB.getById(id);
+    let preferredFilename = customName;
+    if (!preferredFilename) {
       const pathname = new URL(url).pathname;
-      filename = path.basename(pathname) || `download-${Date.now()}.mp4`;
+      preferredFilename = path.basename(pathname) || `download-${Date.now()}.mp4`;
     }
-    if (!path.extname(filename)) {
-      filename += '.mp4';
+    if (!path.extname(preferredFilename)) {
+      preferredFilename += '.mp4';
     }
 
-    const gcsPath = filename;
+    const gcsPath = await allocateUniqueGcsPath(preferredFilename, {
+      jobId: id,
+      excludeJobId: id,
+      reusePath: existingJob?.gcs_path || null,
+    });
+    const filename = gcsPath;
+
+    updateDownload(id, {
+      name: filename,
+      gcs_path: gcsPath,
+      status_text: 'Connecting to stream...',
+    });
+
+    const headResponse = await axios.head(url, { timeout: 15000 }).catch(() => null);
+    const totalBytes = headResponse ? parseInt(headResponse.headers['content-length'] || '0', 10) : 0;
 
     updateDownload(id, {
       name: filename,
@@ -994,13 +1134,18 @@ async function completeDownload(id, gcsPath, totalBytes, isMultiFile = false) {
       console.log(`[Catalog] Automatically indexed downloaded media: ${metadata.title}`);
     } catch (err) {
       console.log(`[Catalog] Ingestion completed for ${gcsPath}`);
+    } finally {
+      releaseReservedGcsPath(gcsPath, id);
     }
+  } else {
+    releaseReservedGcsPath(gcsPath, id);
   }
 }
 
 function failDownload(id, errorMsg) {
   const job = activeJobs.get(id);
   if (job) {
+    releaseReservedGcsPath(job.gcs_path, id);
     job.status = 'failed';
     job.error = errorMsg;
     job.status_text = `Failed: ${errorMsg}`;
@@ -1040,6 +1185,7 @@ export function pauseDownload(id) {
     job.speed = 0;
     downloadsDB.upsert(job);
     broadcastProgress(job);
+    releaseReservedGcsPath(job.gcs_path, id);
     activeJobs.delete(id);
     checkAndEmitIdle();
     return true;
@@ -1116,6 +1262,7 @@ export function cancelDownload(id, shouldUpsert = true) {
       downloadsDB.upsert(job);
       broadcastProgress(job);
     }
+    releaseReservedGcsPath(job.gcs_path, id);
     activeJobs.delete(id);
     checkAndEmitIdle();
     return true;
@@ -1183,6 +1330,8 @@ export default {
   startTorrentFromBuffer,
   registerDirectUpload,
   completeDirectUpload,
+  allocateUniqueGcsPath,
+  releaseReservedGcsPath,
   pauseDownload,
   resumeDownload,
   cancelDownload,

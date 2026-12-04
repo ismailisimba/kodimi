@@ -3,7 +3,7 @@ import fs from 'fs';
 import path from 'path';
 import { mediaDB, playbackDB, ensureMediaCacheFresh, normalizeSeriesKey } from '../db/database.js';
 import { scanAndIndexBucket, syncGcsTimestampsOnly, getScanStatus } from '../services/scanner.js';
-import { enrichMediaMetadata, isPlaceholderOrGenericPlot } from '../services/aiTagger.js';
+import { enrichMediaMetadata, isPlaceholderOrGenericPlot, hasVaultPlaceholderMetadata } from '../services/aiTagger.js';
 import { getThumbnailRedirectUrl, getOrGenerateThumbnail, getOrProbeDuration } from '../services/transcoder.js';
 import { requireAuth, requireOwner, isVaultAuthorized } from '../services/auth.js';
 import config from '../config/env.js';
@@ -159,18 +159,26 @@ router.post('/series/:name/retag', requireAuth, requireOwner, async (req, res) =
   for (let i = 0; i < episodes.length; i++) {
     const ep = episodes[i];
     try {
+      const ignoreAdultHeuristic = ep.vault_override === 'public' || !showAdult;
       const updatedMeta = await enrichMediaMetadata(ep.filename || ep.gcs_path, ep.size_bytes, '', {
         matchHint: matchHint || seriesName,
+        ignoreAdultHeuristic,
       });
-      const saved = await mediaDB.upsert({
-        ...ep,
-        ...updatedMeta,
-        id: ep.id,
-        gcs_path: ep.gcs_path,
-        gcs_created_at: ep.gcs_created_at,
-        created_at: ep.created_at,
-        is_adult: Boolean(ep.is_adult || updatedMeta.is_adult),
-      });
+      const resolvedAdult =
+        ep.vault_override === 'public' ? false : Boolean(ep.is_adult || updatedMeta.is_adult);
+      const saved = await mediaDB.upsert(
+        {
+          ...ep,
+          ...updatedMeta,
+          id: ep.id,
+          gcs_path: ep.gcs_path,
+          gcs_created_at: ep.gcs_created_at,
+          created_at: ep.created_at,
+          is_adult: resolvedAdult,
+          vault_override: ep.vault_override ?? null,
+        },
+        ep.vault_override === 'public'
+      );
       if (saved.series_name) {
         finalSeriesName = saved.series_name;
       }
@@ -214,6 +222,33 @@ router.patch('/series/:name/category', requireAuth, requireOwner, async (req, re
   }
 });
 
+// Rename an entire TV series or social playlist (Owner-only; requires Vault PIN if private)
+router.patch('/series/:name/title', requireAuth, requireOwner, async (req, res) => {
+  await ensureMediaCacheFresh();
+  const seriesName = decodeURIComponent(req.params.name);
+  const { title } = req.body || {};
+  const showAdult = req.body?.adult === true || req.query.adult === 'true';
+
+  if (showAdult && !isVaultAuthorized(req)) {
+    return res.status(403).json({ error: 'Vault PIN required', vaultRequired: true });
+  }
+  if (!title || !String(title).trim()) {
+    return res.status(400).json({ error: 'title is required' });
+  }
+
+  try {
+    const result = await mediaDB.renameSeries(seriesName, title, showAdult);
+    if (!result) {
+      return res.status(404).json({ error: `No items found for series "${seriesName}"` });
+    }
+    const profileId = getProfileId(req);
+    const data = mediaDB.getSeriesSeasons(result.seriesName, showAdult, profileId);
+    res.json({ success: true, updatedCount: result.updatedCount, seriesName: result.seriesName, data });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
 // Add or remove tags/genres across an entire TV series or social playlist (Owner-only)
 router.patch('/series/:name/tags', requireAuth, requireOwner, async (req, res) => {
   await ensureMediaCacheFresh();
@@ -231,6 +266,33 @@ router.patch('/series/:name/tags', requireAuth, requireOwner, async (req, res) =
       { addTags, removeTags, addGenres, removeGenres },
       showAdult
     );
+    if (!result) {
+      return res.status(404).json({ error: `No items found for series "${seriesName}"` });
+    }
+    const profileId = getProfileId(req);
+    const data = mediaDB.getSeriesSeasons(result.seriesName, showAdult, profileId);
+    res.json({ success: true, updatedCount: result.updatedCount, seriesName: result.seriesName, data });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+// Rename an entire TV series or social playlist (Owner-only; requires Vault PIN if private)
+router.patch('/series/:name/title', requireAuth, requireOwner, async (req, res) => {
+  await ensureMediaCacheFresh();
+  const seriesName = decodeURIComponent(req.params.name);
+  const { title } = req.body || {};
+  const showAdult = req.body?.adult === true || req.query.adult === 'true';
+
+  if (showAdult && !isVaultAuthorized(req)) {
+    return res.status(403).json({ error: 'Vault PIN required', vaultRequired: true });
+  }
+  if (!title || !String(title).trim()) {
+    return res.status(400).json({ error: 'title is required' });
+  }
+
+  try {
+    const result = await mediaDB.renameSeries(seriesName, title, showAdult);
     if (!result) {
       return res.status(404).json({ error: `No items found for series "${seriesName}"` });
     }
@@ -282,16 +344,23 @@ router.post('/retag-inaccurate', requireAuth, requireOwner, async (req, res) => 
 
       for (const item of candidates) {
         try {
-          const enriched = await enrichMediaMetadata(item.filename || item.gcs_path, item.size_bytes);
-          await mediaDB.upsert({
-            ...item,
-            ...enriched,
-            id: item.id,
-            gcs_path: item.gcs_path,
-            gcs_created_at: item.gcs_created_at,
-            created_at: item.created_at,
-            is_adult: Boolean(item.is_adult),
+          const ignoreAdultHeuristic = item.vault_override === 'public';
+          const enriched = await enrichMediaMetadata(item.filename || item.gcs_path, item.size_bytes, '', {
+            ignoreAdultHeuristic,
           });
+          await mediaDB.upsert(
+            {
+              ...item,
+              ...enriched,
+              id: item.id,
+              gcs_path: item.gcs_path,
+              gcs_created_at: item.gcs_created_at,
+              created_at: item.created_at,
+              is_adult: Boolean(item.is_adult),
+              vault_override: item.vault_override ?? null,
+            },
+            ignoreAdultHeuristic
+          );
           retagBatchState.updated++;
         } catch (err) {
           console.warn(`[Backfill Retag] Failed for ${item.filename}:`, err.message);
@@ -406,25 +475,38 @@ router.get('/:id', requireAuth, async (req, res) => {
 });
 
 router.post('/:id/retag', requireAuth, requireOwner, async (req, res) => {
+  await ensureMediaCacheFresh();
   const item = mediaDB.getById(req.params.id);
   if (!item) {
     return res.status(404).json({ error: 'Media not found' });
   }
+  if (item.is_adult && !isVaultAuthorized(req)) {
+    return res.status(403).json({ error: 'Vault PIN required', vaultRequired: true });
+  }
 
   try {
     const matchHint = typeof req.body?.matchHint === 'string' ? req.body.matchHint.trim() : '';
+    const ignoreAdultHeuristic =
+      item.vault_override === 'public' || (!item.is_adult && Boolean(matchHint));
     const updatedMeta = await enrichMediaMetadata(item.filename || item.gcs_path, item.size_bytes, '', {
       matchHint,
+      ignoreAdultHeuristic,
     });
-    const updated = await mediaDB.upsert({
-      ...item,
-      ...updatedMeta,
-      id: item.id,
-      gcs_path: item.gcs_path,
-      gcs_created_at: item.gcs_created_at,
-      created_at: item.created_at,
-      is_adult: Boolean(item.is_adult || updatedMeta.is_adult),
-    });
+    const resolvedAdult =
+      item.vault_override === 'public' ? false : Boolean(item.is_adult || updatedMeta.is_adult);
+    const updated = await mediaDB.upsert(
+      {
+        ...item,
+        ...updatedMeta,
+        id: item.id,
+        gcs_path: item.gcs_path,
+        gcs_created_at: item.gcs_created_at,
+        created_at: item.created_at,
+        is_adult: resolvedAdult,
+        vault_override: item.vault_override ?? null,
+      },
+      item.vault_override === 'public'
+    );
     res.json({ success: true, item: updated });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -467,24 +549,100 @@ router.patch('/:id/tags', requireAuth, requireOwner, async (req, res) => {
   }
 });
 
-router.post('/:id/vault-toggle', requireAuth, requireOwner, async (req, res) => {
+// Rename an individual media item in either Public Library or Private Vault (Owner-only)
+router.patch('/:id/title', requireAuth, requireOwner, async (req, res) => {
+  await ensureMediaCacheFresh();
   const item = mediaDB.getById(req.params.id);
   if (!item) {
     return res.status(404).json({ error: 'Media not found' });
   }
+  if (item.is_adult && !isVaultAuthorized(req)) {
+    return res.status(403).json({ error: 'Vault PIN required to rename private media', vaultRequired: true });
+  }
 
-  const { is_adult } = req.body;
+  const { title } = req.body || {};
+  if (!title || !String(title).trim()) {
+    return res.status(400).json({ error: 'title is required' });
+  }
+
+  try {
+    const updated = await mediaDB.rename(req.params.id, title);
+    console.log(`[Rename] "${item.title}" -> "${updated.title}" (${updated.is_adult ? 'Private Vault' : 'Public Library'})`);
+    res.json({ success: true, item: updated });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+router.post('/:id/vault-toggle', requireAuth, requireOwner, async (req, res) => {
+  await ensureMediaCacheFresh();
+  const item = mediaDB.getById(req.params.id);
+  if (!item) {
+    return res.status(404).json({ error: 'Media not found' });
+  }
+  if (item.is_adult && !isVaultAuthorized(req)) {
+    return res.status(403).json({ error: 'Vault PIN required', vaultRequired: true });
+  }
+
+  const { is_adult } = req.body || {};
   const newAdultState = typeof is_adult === 'boolean' ? is_adult : !item.is_adult;
+  const nextOverride = newAdultState ? 'vault' : 'public';
 
-  const updated = await mediaDB.upsert(
-    {
+  let payload = {
+    ...item,
+    is_adult: newAdultState,
+    vault_override: nextOverride,
+  };
+
+  // When restoring an item from Private Vault -> Public Library, strip vault placeholders
+  // and automatically re-enrich metadata with Gemini search grounding.
+  if (!newAdultState && hasVaultPlaceholderMetadata(item)) {
+    const cleanGenres = (Array.isArray(item.genres) ? item.genres : []).filter(
+      (g) => !/^(adult|erotic|18\+|nsfw|private|xxx)$/i.test(String(g).trim())
+    );
+    const cleanTags = (Array.isArray(item.tags) ? item.tags : []).filter(
+      (t) => !/^(private|18\+|adult|nsfw|xxx)$/i.test(String(t).trim())
+    );
+    const vaultImgRe = /photo-1518173946687-a4c8892bbd9f/i;
+    const sanitized = {
       ...item,
-      is_adult: newAdultState,
-    },
-    true
-  );
+      genres: cleanGenres,
+      tags: cleanTags,
+      plot: String(item.plot || '').trim() === 'Private Media content.' ? '' : item.plot,
+      poster_url: vaultImgRe.test(String(item.poster_url || '')) ? null : item.poster_url,
+      backdrop_url: vaultImgRe.test(String(item.backdrop_url || '')) ? null : item.backdrop_url,
+      is_adult: false,
+      vault_override: 'public',
+    };
 
-  console.log(`[Vault Toggle] Moved "${item.title}" to ${newAdultState ? 'Private Vault' : 'Public Library'}`);
+    try {
+      const enriched = await enrichMediaMetadata(item.filename || item.gcs_path, item.size_bytes, '', {
+        ignoreAdultHeuristic: true,
+      });
+      payload = {
+        ...sanitized,
+        ...enriched,
+        id: item.id,
+        gcs_path: item.gcs_path,
+        filename: item.filename,
+        gcs_created_at: item.gcs_created_at,
+        created_at: item.created_at,
+        duration: item.duration,
+        bitrate_kbps: item.bitrate_kbps,
+        audio_tracks: item.audio_tracks,
+        custom_subtitles: item.custom_subtitles,
+        is_adult: false,
+        vault_override: 'public',
+      };
+    } catch (err) {
+      console.warn(`[Vault Toggle] Auto-enrichment fallback for "${item.filename}": ${err.message}`);
+      payload = sanitized;
+    }
+  }
+
+  const updated = await mediaDB.upsert(payload, true);
+
+  console.log(`[Vault Toggle] Moved "${updated.title}" to ${newAdultState ? 'Private Vault' : 'Public Library'} (override=${nextOverride})`);
   res.json({ success: true, item: updated, is_adult: newAdultState });
 });
 

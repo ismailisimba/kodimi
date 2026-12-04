@@ -2,8 +2,8 @@
  * Kodimi Main Application Controller
  * Enhanced with Private Vault (PIN-protected), Material Design 3, & Multi-Resolution Player
  */
-import { api, authState, vaultState, profileState } from './api.js?v=34';
-import KodimiPlayer from './player.js?v=34';
+import { api, authState, vaultState, profileState } from './api.js?v=35';
+import KodimiPlayer from './player.js?v=35';
 import {
   renderHeroBanner,
   renderMediaCard,
@@ -21,7 +21,7 @@ import {
   collapseGroupedMedia,
   sortMoviesList,
   escapeHtml,
-} from './components.js?v=34';
+} from './components.js?v=35';
 
 // Feature-detect native Popover API and load polyfill only when missing
 if (typeof HTMLElement !== 'undefined' && !Object.hasOwn(HTMLElement.prototype, 'popover')) {
@@ -211,6 +211,11 @@ class KodimiApp {
     this.detailFixMatchRow = document.getElementById('detail-fix-match-row');
     this.detailFixMatchInput = document.getElementById('detail-fix-match-input');
     this.detailFixMatchApply = document.getElementById('detail-fix-match-apply');
+    this.detailRenameBtn = document.getElementById('detail-rename-btn');
+    this.detailRenameForm = document.getElementById('detail-rename-form');
+    this.detailRenameInput = document.getElementById('detail-rename-input');
+    this.detailRenameSave = document.getElementById('detail-rename-save');
+    this.detailRenameCancel = document.getElementById('detail-rename-cancel');
     this.detailSubtitleBtn = document.getElementById('detail-subtitle-btn');
     this.detailSubtitleBtnText = document.getElementById('detail-subtitle-btn-text');
     this.detailDeleteBtn = document.getElementById('detail-delete-btn');
@@ -584,8 +589,37 @@ class KodimiApp {
     if (this.detailGenres) this.detailGenres.addEventListener('click', handleDetailChipRemove);
     if (this.detailTags) this.detailTags.addEventListener('click', handleDetailChipRemove);
 
-    // Series / Playlist Modal Tag / Genre Editor submit (Owner-only)
+    // Series / Playlist Modal Tag / Genre Editor & Rename submit (Owner-only)
     document.addEventListener('submit', async (e) => {
+      const renameForm = e.target.closest('#series-rename-form');
+      if (renameForm && profileState.isOwner()) {
+        e.preventDefault();
+        const oldSeriesName = renameForm.dataset.seriesName;
+        const input = renameForm.querySelector('#series-rename-input');
+        const saveBtn = renameForm.querySelector('#series-rename-save-btn');
+        const nextTitle = input ? input.value.trim() : '';
+        if (!oldSeriesName || !nextTitle) return;
+
+        const isAdult = Boolean(this.currentSeriesData?.series?.is_adult);
+        try {
+          if (saveBtn) saveBtn.disabled = true;
+          const res = await api.renameSeries(oldSeriesName, nextTitle, isAdult);
+          if (res?.data) {
+            this.currentSeriesData = res.data;
+            this.renderSeriesModal(this.currentSeriesData, this.activeSeason || 1);
+          }
+          await this.loadData();
+          if (vaultState.isUnlocked()) {
+            await this.loadVaultData();
+          }
+        } catch (err) {
+          alert(`Couldn't rename collection: ${err.message}`);
+        } finally {
+          if (saveBtn) saveBtn.disabled = false;
+        }
+        return;
+      }
+
       const form = e.target.closest('#series-tag-editor-form');
       if (!form || !profileState.isOwner()) return;
       e.preventDefault();
@@ -651,7 +685,64 @@ class KodimiApp {
       this.detailFixMatchInput.addEventListener('keydown', (e) => {
         if (e.key === 'Enter') {
           e.preventDefault();
+          if (e.isComposing || e.keyCode === 229) return;
           this.handleRetagMedia(this.detailFixMatchInput.value.trim());
+        }
+      });
+    }
+    if (this.detailRenameBtn && this.detailRenameForm && this.detailRenameInput) {
+      this.detailRenameBtn.addEventListener('click', () => {
+        if (!this.activeMedia || !profileState.isOwner()) return;
+        const isHidden = this.detailRenameForm.style.display === 'none';
+        this.detailRenameForm.style.display = isHidden ? 'flex' : 'none';
+        if (isHidden) {
+          this.detailRenameInput.value = this.activeMedia.title || '';
+          this.detailRenameInput.focus();
+          this.detailRenameInput.select();
+        }
+      });
+      this.detailRenameCancel?.addEventListener('click', () => {
+        this.detailRenameForm.style.display = 'none';
+        this.detailRenameBtn.focus();
+      });
+      this.detailRenameInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          this.detailRenameForm.style.display = 'none';
+          this.detailRenameBtn.focus();
+        }
+      });
+      this.detailRenameForm.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        if (!this.activeMedia || !profileState.isOwner()) return;
+        const nextTitle = this.detailRenameInput.value.trim();
+        if (!nextTitle) return;
+
+        try {
+          if (this.detailRenameSave) this.detailRenameSave.disabled = true;
+          const res = await api.renameMedia(this.activeMedia.id, nextTitle);
+          if (res?.item) {
+            this.activeMedia = res.item;
+            this.openDetailModal(res.item);
+          }
+          await this.loadData();
+          if (vaultState.isUnlocked()) {
+            await this.loadVaultData();
+          }
+          if (this.seriesModal && this.seriesModal.classList.contains('open') && this.currentSeriesData?.series) {
+            const targetSeries =
+              res?.item?.series_name ||
+              this.currentSeriesData.series.series_name ||
+              this.currentSeriesData.series.title;
+            if (targetSeries) {
+              await this.openSeriesModal(targetSeries);
+            }
+          }
+        } catch (err) {
+          alert(`Couldn't rename title: ${err.message}`);
+        } finally {
+          if (this.detailRenameSave) this.detailRenameSave.disabled = false;
         }
       });
     }
@@ -696,8 +787,12 @@ class KodimiApp {
       this.detailVaultBtn.addEventListener('click', async () => {
         if (!this.activeMedia) return;
         const targetAdult = !this.activeMedia.is_adult;
+        const prevText = this.detailVaultText ? this.detailVaultText.textContent : '';
         try {
           this.detailVaultBtn.disabled = true;
+          if (this.detailVaultText) {
+            this.detailVaultText.textContent = targetAdult ? 'Moving to Vault' : 'Restoring to Public';
+          }
           const res = await api.toggleVault(this.activeMedia.id, targetAdult);
           if (res && res.item) {
             this.activeMedia = res.item;
@@ -708,6 +803,7 @@ class KodimiApp {
             await this.loadVaultData();
           }
         } catch (err) {
+          if (this.detailVaultText && prevText) this.detailVaultText.textContent = prevText;
           alert(`Failed to move item: ${err.message}`);
         } finally {
           this.detailVaultBtn.disabled = false;
@@ -811,7 +907,30 @@ class KodimiApp {
         return;
       }
 
-      // 3c. Series Fix Match Toggle & Series Re-tag Buttons
+      // 3c. Series Rename & Fix Match Toggle + Re-tag Buttons
+      const seriesRenameToggle = e.target.closest('#series-rename-toggle-btn');
+      if (seriesRenameToggle && profileState.isOwner()) {
+        const form = document.getElementById('series-rename-form');
+        const input = document.getElementById('series-rename-input');
+        if (form) {
+          const isHidden = form.style.display === 'none';
+          form.style.display = isHidden ? 'flex' : 'none';
+          if (isHidden && input) {
+            input.focus();
+            input.select();
+          }
+        }
+        return;
+      }
+
+      const seriesRenameCancel = e.target.closest('#series-rename-cancel-btn');
+      if (seriesRenameCancel) {
+        const form = document.getElementById('series-rename-form');
+        if (form) form.style.display = 'none';
+        document.getElementById('series-rename-toggle-btn')?.focus();
+        return;
+      }
+
       const seriesFixToggle = e.target.closest('#series-fix-match-toggle-btn');
       if (seriesFixToggle) {
         const row = document.getElementById('series-fix-match-row');
@@ -1014,11 +1133,18 @@ class KodimiApp {
     document.addEventListener('keydown', (e) => {
       if (e.key === 'Enter' && e.target && e.target.id === 'series-fix-match-input') {
         e.preventDefault();
+        if (e.isComposing || e.keyCode === 229) return;
         const applyBtn = document.getElementById('series-fix-match-apply-btn');
         const seriesName = applyBtn ? applyBtn.dataset.seriesName : '';
         if (seriesName) {
           this.handleRetagSeries(seriesName, e.target.value.trim());
         }
+      } else if (e.key === 'Escape' && e.target && e.target.id === 'series-rename-input') {
+        e.preventDefault();
+        e.stopPropagation();
+        const form = document.getElementById('series-rename-form');
+        if (form) form.style.display = 'none';
+        document.getElementById('series-rename-toggle-btn')?.focus();
       }
     });
 
@@ -2315,6 +2441,8 @@ class KodimiApp {
   isPrivateOrAdultItem(item) {
     if (!item) return true;
     if (item.is_adult) return true;
+    // Respect explicit Owner manual override when item is marked Public
+    if (item.vault_override === 'public') return false;
     if (Array.isArray(item.genres) && item.genres.some((g) => /^(adult|erotic|18\+|nsfw|private|xxx)$/i.test(String(g).trim()))) {
       return true;
     }
@@ -2325,16 +2453,28 @@ class KodimiApp {
 
     const fullText = `${item.title || ''} ${item.series_name || ''} ${item.filename || ''} ${item.gcs_path || ''}`;
     const fileAndSeriesText = `${item.series_name || ''} ${item.filename || ''} ${item.gcs_path || ''} ${item.type !== 'series' ? (item.title || '') : ''}`;
+    const isEpisodicSeries =
+      (item.type === 'series' && item.season != null && item.episode != null) ||
+      /\bS\d{1,2}[\s-]*E\d{1,3}\b|\bSeason[\s-]*\d{1,2}[\s-]*(?:Episode|Ep)[\s-]*\d{1,3}\b|\b\d{1,2}x\d{1,3}\b/i.test(fullText);
 
-    if (/\b(facefuck|anal|assaholic|porn|porno|xxx|nsfw|creampie|blowjob|handjob|deepthroat|pussy|cock|dickdrainer|slut|sluts|slutty|whore|milf|milfs|hentai|threesome|gangbang|orgy|dildo|masturbat|cumshot|squirt|bdsm|femdom|bondage|fetish|erotic|hardcore|stepmom|stepsis|stepsister|brazzers|bangbros|naughtyamerica|realitykings|mofos|evilangel|blacked|tushy|vixen|deeper|slayed|sextury|21sextury|dorcel|puretaboo|swallowed|realwifestories|fakehostel|fakehub|diabolic|analcollege|woodman|teenslikeitbig|teamskeet|digitalplayground|wickedpictures|onlyfans|manyvids|chaturbate|siterip|ahasss)\b/i.test(fullText)) {
-      return true;
-    }
-    if (/\b(fuck|fucks|fucked|fucking|dick)\b/i.test(fileAndSeriesText)) {
+    // Tier 1: Unambiguous adult tags, acts, and dedicated adult studios (always filtered unless explicitly overridden)
+    if (/\b(facefuck|assaholic|porn|porno|xxx|nsfw|creampie|creampies|blowjob|blowjobs|handjob|footjob|rimjob|deepthroat|dickdrainer|hentai|gangbang|cumshot|brazzers|bangbros|naughtyamerica|realitykings|mofos|evilangel|blacked|blackedraw|tushy|tushyraw|sextury|21sextury|dorcel|puretaboo|realwifestories|fakehostel|fakehub|diabolic|analcollege|woodman|teenslikeitbig|teamskeet|digitalplayground|wickedpictures|onlyfans|manyvids|chaturbate|siterip|ahasss)\b/i.test(fullText)) {
       return true;
     }
     if (/(21 sextury|pure pleasures|pure taboo|naughty america|reality kings|evil angel|fake hostel|fake taxi|anal college|dick drainers|reality junkies|split scenes)/i.test(fullText)) {
       return true;
     }
+
+    // Tier 2: Soft profanity / suggestive English words only filtered for non-episodic items
+    if (!isEpisodicSeries) {
+      if (/\b(anal|pussy|cock|slut|sluts|slutty|whore|milf|milfs|threesome|orgy|dildo|masturbat|squirt|bdsm|femdom|bondage|fetish|erotic|hardcore|stepmom|stepsis|stepsister|vixen|deeper|slayed|swallowed)\b/i.test(fullText)) {
+        return true;
+      }
+      if (/\b(fuck|fucks|fucked|fucking|dick)\b/i.test(fileAndSeriesText)) {
+        return true;
+      }
+    }
+
     const baseName = String(item.filename || item.gcs_path || '').replace(/\.[^/.]+$/, '').trim();
     if (/^(0*\d{1,4}|testvid\d*|vid_?\d+|clip_?\d+|private_?.*)$/i.test(baseName)) {
       return true;
@@ -2756,7 +2896,9 @@ class KodimiApp {
           const matchPlot = m.plot?.toLowerCase().includes(q);
           const matchGenres = m.genres?.some((g) => g.toLowerCase().includes(q));
           const matchTags = m.tags?.some((t) => t.toLowerCase().includes(q));
-          return matchTitle || matchSeries || matchPlot || matchGenres || matchTags;
+          const matchFilename = m.filename?.toLowerCase().includes(q);
+          const matchGcsPath = m.gcs_path?.toLowerCase().includes(q);
+          return matchTitle || matchSeries || matchPlot || matchGenres || matchTags || matchFilename || matchGcsPath;
         });
         if (!['movie', 'continue', 'vault'].includes(this.activeFilter)) {
           filtered = collapseGroupedMedia(filtered, this.seriesList);
@@ -2843,7 +2985,7 @@ class KodimiApp {
     }
 
     // Enforce Owner-only admin buttons inside Media Details Modal
-    [this.detailRetagBtn, this.detailFixMatchBtn, this.detailSubtitleBtn, this.detailVaultBtn, this.detailDeleteBtn].forEach((btn) => {
+    [this.detailRetagBtn, this.detailFixMatchBtn, this.detailRenameBtn, this.detailSubtitleBtn, this.detailVaultBtn, this.detailDeleteBtn].forEach((btn) => {
       if (btn) btn.style.display = isOwner ? 'inline-flex' : 'none';
     });
 
@@ -2879,6 +3021,12 @@ class KodimiApp {
     }
     if (this.detailFixMatchInput) {
       this.detailFixMatchInput.value = '';
+    }
+    if (this.detailRenameForm) {
+      this.detailRenameForm.style.display = 'none';
+    }
+    if (this.detailRenameInput) {
+      this.detailRenameInput.value = item.title || '';
     }
 
     this.detailModal.classList.add('open');
@@ -3135,6 +3283,7 @@ class KodimiApp {
         const reqRes = await api.requestUploadUrl(file.name, file.size, file.type || 'application/octet-stream', uploadCategory);
         const uploadUrl = reqRes.uploadUrl;
         const downloadId = reqRes.downloadId;
+        const allocatedFilename = reqRes.filename || file.name;
 
         statusEl.textContent = 'Uploading to Cloud Storage...';
 
@@ -3176,7 +3325,7 @@ class KodimiApp {
             }
 
             try {
-              await api.completeUpload(file.name, file.size, downloadId, uploadCategory);
+              await api.completeUpload(allocatedFilename, file.size, downloadId, uploadCategory);
               if (statusEl) {
                 statusEl.style.color = '#4caf50';
                 statusEl.textContent = '✓ Saved & added to library!';

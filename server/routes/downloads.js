@@ -1,4 +1,5 @@
 import express from 'express';
+import crypto from 'crypto';
 import path from 'path';
 import config from '../config/env.js';
 import { downloadsDB } from '../db/database.js';
@@ -7,6 +8,8 @@ import {
   startTorrentFromBuffer,
   registerDirectUpload,
   completeDirectUpload,
+  allocateUniqueGcsPath,
+  releaseReservedGcsPath,
   pauseDownload,
   resumeDownload,
   cancelDownload,
@@ -79,18 +82,27 @@ router.post('/request-upload', requireAuth, requireOwner, async (req, res) => {
   }
 
   const cleanFilename = path.basename(filename).replace(/[\r\n\0]/g, '');
+  const uploadJobId = crypto.randomUUID();
+  let allocatedFilename = null;
 
   try {
-    const uploadUrl = await getSignedWriteUrl(cleanFilename, 180);
-    const downloadRecord = registerDirectUpload(cleanFilename, size || 0, category || '');
+    allocatedFilename = await allocateUniqueGcsPath(cleanFilename, {
+      jobId: uploadJobId,
+      reservationTtlMs: 30 * 60 * 1000,
+    });
+    const uploadUrl = await getSignedWriteUrl(allocatedFilename, 180);
+    const downloadRecord = registerDirectUpload(allocatedFilename, size || 0, category || '', uploadJobId);
 
     res.json({
       success: true,
       uploadUrl,
-      filename: cleanFilename,
+      filename: allocatedFilename,
       downloadId: downloadRecord.id,
     });
   } catch (err) {
+    if (allocatedFilename) {
+      releaseReservedGcsPath(allocatedFilename, uploadJobId);
+    }
     console.error('[Upload Request Error]:', err);
     res.status(500).json({ error: err.message });
   }
@@ -106,7 +118,10 @@ router.post('/complete-upload', requireAuth, requireOwner, async (req, res) => {
     return res.status(400).json({ error: 'Filename is required' });
   }
 
-  const cleanFilename = path.basename(filename);
+  const existingUpload = downloadId
+    ? (downloadsDB.getById(downloadId) || (await downloadsDB.getByIdAsync(downloadId).catch(() => null)))
+    : null;
+  const cleanFilename = path.basename(existingUpload?.gcs_path || filename);
 
   try {
     const exists = await fileExists(cleanFilename);

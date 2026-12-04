@@ -35,29 +35,44 @@ export function heuristicParseFilename(filename, contextHint = '') {
   let clean = base.replace(/[\._]/g, ' ');
   const combinedText = `${filename} ${clean} ${contextHint} ${contextHint.replace(/[\._]/g, ' ')}`;
 
-  // Detect adult content tags, studios, & keywords (err on side of caution)
-  const ADULT_WORD_PATTERNS = [
-    'fuck', 'fucks', 'fucked', 'fucking', 'fucker', 'facefuck', 'anal', 'assaholic',
-    'porn', 'porno', 'xxx', 'nsfw', 'creampie', 'creampies', 'blowjob', 'blowjobs',
-    'handjob', 'footjob', 'rimjob', 'deepthroat', 'pussy', 'pussies', 'cock', 'cocks',
-    'dick', 'dicks', 'dickdrainer', 'tits', 'boobs', 'slut', 'sluts', 'slutty',
-    'whore', 'whores', 'milf', 'milfs', 'hentai', 'threesome', 'foursome', 'gangbang',
-    'orgy', 'dildo', 'masturbat', 'masturbate', 'masturbation', 'cum', 'cumshot', 'squirt',
-    'bdsm', 'femdom', 'bondage', 'fetish', 'erotic', 'hardcore', 'stepmom', 'stepsis',
-    'stepsister', 'stepson', 'stepdad', 'stepbrother', 'lesbian', 'lesbians',
+  // Two-tier adult content detection:
+  // 1) Hard/unambiguous adult indicators (explicit porn/NSFW tags, acts, and dedicated adult studios)
+  //    always trigger auto-vaulting, even if an episodic SxxExx code is present.
+  // 2) Soft/context-sensitive words (profanity, suggestive words, or studio names that are common
+  //    English words) only trigger auto-vaulting on non-episodic files so mainstream TV episodes
+  //    like "The Body S01E01: Slutty God" or "The End of the Fucking World S01E01" are not falsely vaulted.
+  const HARD_ADULT_WORD_PATTERNS = [
+    'facefuck', 'assaholic', 'porn', 'porno', 'xxx', 'nsfw',
+    'creampie', 'creampies', 'blowjob', 'blowjobs', 'handjob', 'footjob',
+    'rimjob', 'deepthroat', 'dickdrainer', 'hentai', 'gangbang', 'cumshot',
     'brazzers', 'bangbros', 'naughtyamerica', 'realitykings', 'mofos', 'evilangel',
-    'blacked', 'blackedraw', 'tushy', 'tushyraw', 'vixen', 'deeper', 'slayed',
-    'sextury', '21sextury', 'dorcel', 'puretaboo', 'swallowed', 'realwifestories',
-    'fakehostel', 'fakehub', 'diabolic', 'analcollege', 'woodman', 'teenslikeitbig',
-    'teamskeet', 'digitalplayground', 'wickedpictures', 'onlyfans', 'manyvids', 'chaturbate',
-    'siterip', 'ahasss', 'symmetrical'
+    'blacked', 'blackedraw', 'tushy', 'tushyraw', 'sextury', '21sextury', 'dorcel',
+    'puretaboo', 'realwifestories', 'fakehostel', 'fakehub', 'diabolic',
+    'analcollege', 'woodman', 'teenslikeitbig', 'teamskeet', 'digitalplayground',
+    'wickedpictures', 'onlyfans', 'manyvids', 'chaturbate', 'siterip', 'ahasss', 'symmetrical',
   ];
 
-  const ADULT_PHRASE_PATTERNS = [
+  const SOFT_ADULT_WORD_PATTERNS = [
+    'fuck', 'fucks', 'fucked', 'fucking', 'fucker', 'anal',
+    'pussy', 'pussies', 'cock', 'cocks', 'dick', 'dicks', 'tits', 'boobs',
+    'slut', 'sluts', 'slutty', 'whore', 'whores', 'milf', 'milfs',
+    'threesome', 'foursome', 'orgy', 'dildo', 'masturbat', 'masturbate', 'masturbation',
+    'cum', 'squirt', 'bdsm', 'femdom', 'bondage', 'fetish', 'erotic', 'hardcore',
+    'stepmom', 'stepsis', 'stepsister', 'stepson', 'stepdad', 'stepbrother',
+    'lesbian', 'lesbians', 'vixen', 'deeper', 'slayed', 'swallowed',
+  ];
+
+  const HARD_ADULT_PHRASE_PATTERNS = [
     '21 sextury', 'pure pleasures', 'pure taboo', 'naughty america', 'reality kings',
     'evil angel', 'team skeet', 'new sensations', 'sweet sinner', 'marc dorcel',
     'swap fuck', 'daughter swap', 'wife swap', 'horny housewives', 'sex addicts',
-    'avi love', 'harley jade', 'pigtail facefuck', 'sluts love', 'split scenes', 'wicked pictures'
+    'avi love', 'harley jade', 'pigtail facefuck', 'sluts love', 'split scenes', 'wicked pictures',
+  ];
+
+  const HARD_ADULT_SUBSTRING_PATTERNS = [
+    'porn', 'xxx', 'creampie', 'blowjob', 'dickdrainer', 'puretaboo',
+    'realwifestories', 'fakehostel', 'diabolic', 'ahasss', 'symmetrical',
+    'assaholic', 'sextury', 'brazzers', 'bangbros', 'blacked', 'tushy',
   ];
 
   const sePattern = /\bS(\d{1,2})[\s-]*E(\d{1,3})\b/i;
@@ -68,12 +83,20 @@ export function heuristicParseFilename(filename, contextHint = '') {
     seasonEpWordsPattern.test(combinedText) ||
     xFormatPattern.test(combinedText);
 
-  const wordRegex = new RegExp(`\\b(${ADULT_WORD_PATTERNS.join('|')})\\b`, 'i');
-  const phraseRegex = new RegExp(`(${ADULT_PHRASE_PATTERNS.join('|')}|fuck|porn|xxx|creampie|blowjob|dickdrainer|puretaboo|swallowed|realwifestories|fakehostel|diabolic|ahasss|symmetrical|assaholic|sextury|brazzers|bangbros|blacked|tushy)`, 'i');
+  const hardWordRegex = new RegExp(`\\b(${HARD_ADULT_WORD_PATTERNS.join('|')})\\b`, 'i');
+  const hardPhraseRegex = new RegExp(
+    `(${HARD_ADULT_PHRASE_PATTERNS.join('|')}|${HARD_ADULT_SUBSTRING_PATTERNS.join('|')})`,
+    'i'
+  );
+  const softWordRegex = new RegExp(`\\b(${SOFT_ADULT_WORD_PATTERNS.join('|')})\\b`, 'i');
+  const softSubstringRegex = /(fuck|swallowed)/i;
+
+  const isHardAdult = hardWordRegex.test(combinedText) || hardPhraseRegex.test(combinedText);
+  const isSoftAdult = !hasEpisodeCode && (softWordRegex.test(combinedText) || softSubstringRegex.test(combinedText));
   const scenePattern = /\bscene\s+\d+\b/i.test(combinedText) && /\b(1080p|720p|2160p|4k)\b/i.test(combinedText) && !hasEpisodeCode;
   const genericPrivatePattern = /^(0*\d{1,4}|testvid\d*|vid_?\d+|clip_?\d+|private_?.*)$/i.test(base.trim());
 
-  const isAdult = wordRegex.test(combinedText) || phraseRegex.test(combinedText) || scenePattern || genericPrivatePattern;
+  const isAdult = isHardAdult || isSoftAdult || scenePattern || genericPrivatePattern;
 
   // Detect Season & Episode (e.g. S01E02, S05 E05, S05-E05, Season 5 Episode 5, or 1x02)
   const seMatch = clean.match(sePattern) || clean.match(seasonEpWordsPattern) || clean.match(xFormatPattern);
@@ -233,6 +256,47 @@ export function isPlaceholderOrGenericPlot(plot) {
     return true;
   }
   return false;
+}
+
+const VAULT_PLACEHOLDER_IMAGE_RE = /photo-1518173946687-a4c8892bbd9f/i;
+
+/**
+ * Checks whether an item currently carries auto-vault placeholder metadata
+ * that should be cleaned & re-enriched when moved back to Public Library.
+ */
+export function hasVaultPlaceholderMetadata(item) {
+  if (!item || typeof item !== 'object') return false;
+  if (String(item.plot || '').trim() === 'Private Media content.') return true;
+  if (
+    Array.isArray(item.genres) &&
+    item.genres.some((g) => /^(adult|erotic|18\+|nsfw|xxx)$/i.test(String(g).trim()))
+  ) {
+    return true;
+  }
+  if (
+    Array.isArray(item.tags) &&
+    item.tags.some((t) => /^(private|18\+|adult|nsfw|xxx)$/i.test(String(t).trim()))
+  ) {
+    return true;
+  }
+  if (
+    VAULT_PLACEHOLDER_IMAGE_RE.test(String(item.poster_url || '')) ||
+    VAULT_PLACEHOLDER_IMAGE_RE.test(String(item.backdrop_url || ''))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Detects vague AI fallback titles (e.g. "Unknown Video") so unrecognized direct downloads
+ * retain a recognizable filename stem instead of becoming anonymous duplicates.
+ */
+export function isGenericUnidentifiedTitle(title) {
+  if (!title || typeof title !== 'string') return true;
+  const t = title.trim();
+  if (!t) return true;
+  return /^(unknown|untitled|unclassified|unidentified|misc|miscellaneous|no\s*title)(\s+(video|media|file|clip|movie|item))?$/i.test(t);
 }
 
 /**
@@ -426,10 +490,11 @@ export async function generateGroundedMetadataJson(client, prompt) {
 export async function enrichMediaMetadata(filename, fileSize = 0, contextHint = '', options = {}) {
   const matchHint = typeof options?.matchHint === 'string' ? options.matchHint.trim() : '';
   const categoryOverride = typeof options?.category === 'string' ? options.category.trim().toLowerCase() : '';
+  const ignoreAdultHeuristic = Boolean(options?.ignoreAdultHeuristic);
   const parsed = heuristicParseFilename(filename, contextHint);
 
-  // If adult content, avoid sending to general safety filters and generate structured tags
-  if (parsed.is_adult) {
+  // If adult content (and not explicitly bypassed by Owner override), avoid sending to general safety filters
+  if (parsed.is_adult && !ignoreAdultHeuristic) {
     return {
       ...parsed,
       size_bytes: fileSize,
@@ -445,7 +510,8 @@ export async function enrichMediaMetadata(filename, fileSize = 0, contextHint = 
   const client = getAIClient();
   if (!client) {
     // Generate fallback visuals
-    return applyCategoryOverride(generateFallbackMetadata(parsed, fileSize), categoryOverride);
+    const fallback = applyCategoryOverride(generateFallbackMetadata(parsed, fileSize), categoryOverride);
+    return ignoreAdultHeuristic ? { ...fallback, is_adult: false } : fallback;
   }
 
   try {
@@ -517,13 +583,15 @@ Return ONLY a strictly valid JSON object matching:
     const aiData = await generateGroundedMetadataJson(client, prompt);
 
     // If filename has SxxExx and parsed.is_adult is false, never allow AI hallucination to mark it as adult
-    const isAdultDetected = Boolean(
-      parsed.is_adult ||
-        (parsed.season === null &&
-          parsed.episode === null &&
-          (aiData.is_adult ||
-            (Array.isArray(aiData.genres) && aiData.genres.some((g) => /adult|erotic|xxx|porn/i.test(g)))))
-    );
+    const isAdultDetected =
+      !ignoreAdultHeuristic &&
+      Boolean(
+        parsed.is_adult ||
+          (parsed.season === null &&
+            parsed.episode === null &&
+            (aiData.is_adult ||
+              (Array.isArray(aiData.genres) && aiData.genres.some((g) => /adult|erotic|xxx|porn/i.test(g)))))
+      );
 
     if (isAdultDetected) {
       return {
@@ -554,7 +622,14 @@ Return ONLY a strictly valid JSON object matching:
       }
     }
 
-    let finalTitle = aiData.title || parsed.title;
+    const rawAiTitle = typeof aiData.title === 'string' ? aiData.title.trim() : '';
+    const fallbackStem = String(filename || '').replace(/\.[^/.]+$/, '').trim();
+    let finalTitle =
+      rawAiTitle && !isGenericUnidentifiedTitle(rawAiTitle)
+        ? rawAiTitle
+        : parsed.title && !isGenericUnidentifiedTitle(parsed.title)
+          ? parsed.title
+          : fallbackStem || rawAiTitle || 'Untitled';
 
     if (finalType === 'series') {
       const sNum = aiData.season ?? parsed.season;
@@ -599,7 +674,8 @@ Return ONLY a strictly valid JSON object matching:
     return applyCategoryOverride(result, categoryOverride);
   } catch (err) {
     console.warn(`[AI] Gemini enrichment failed for "${filename}": ${err.message}. Using fallback.`);
-    return applyCategoryOverride(generateFallbackMetadata(parsed, fileSize), categoryOverride);
+    const fallback = applyCategoryOverride(generateFallbackMetadata(parsed, fileSize), categoryOverride);
+    return ignoreAdultHeuristic ? { ...fallback, is_adult: false } : fallback;
   }
 }
 
@@ -707,6 +783,8 @@ export default {
   MEDIA_METADATA_JSON_SCHEMA,
   heuristicParseFilename,
   isPlaceholderOrGenericPlot,
+  hasVaultPlaceholderMetadata,
+  isGenericUnidentifiedTitle,
   extractJsonObject,
   enrichMediaMetadata,
   applyCategoryOverride,

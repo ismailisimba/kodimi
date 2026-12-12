@@ -158,19 +158,17 @@ test('mediaDB separates overarching series_plot from individual episode plot in 
   }
 });
 
-test('generateGroundedMetadataJson fails over across active Gemini models on 503 and skips cooled models', async () => {
+test('generateGroundedMetadataJson fails over across Neon -> Hydrogen -> Flash on 503 and skips cooled models', async () => {
   _resetAiTaggerCooldownsForTests();
-  const chain = buildMetadataFallbackChain('gemini-3.8-flash');
-  assert.equal(chain[0], 'gemini-3.8-flash');
-  assert.ok(chain.includes('gemini-2.5-flash'));
-  assert.ok(chain.includes('gemini-3.5-flash-lite'));
+  const chain = buildMetadataFallbackChain('gemini-4-neon');
+  assert.deepEqual(chain, ['gemini-4-neon', 'gemini-4-hydrogen', 'gemini-3.8-flash']);
 
   const calls = [];
   const fakeClient = {
     interactions: {
       async create(params, opts) {
         calls.push({ model: params.model, maxRetries: opts?.maxRetries });
-        if (params.model === 'gemini-3.8-flash') {
+        if (params.model === 'gemini-4-neon') {
           throw Object.assign(new Error('503 UNAVAILABLE: high demand'), { status: 503 });
         }
         return {
@@ -189,14 +187,40 @@ test('generateGroundedMetadataJson fails over across active Gemini models on 503
   try {
     const first = await generateGroundedMetadataJson(fakeClient, 'Identify Extreme Job');
     assert.equal(first.title, 'Extreme Job');
-    assert.deepEqual(calls.map((c) => c.model), ['gemini-3.8-flash', 'gemini-2.5-flash']);
+    assert.deepEqual(calls.map((c) => c.model), ['gemini-4-neon', 'gemini-4-hydrogen']);
     assert.ok(calls.every((c) => c.maxRetries === 0));
 
-    // Subsequent call skips cooled gemini-3.8-flash and calls healthy gemini-2.5-flash directly
+    // Subsequent call skips cooled gemini-4-neon and calls healthy gemini-4-hydrogen directly
     calls.length = 0;
     const second = await generateGroundedMetadataJson(fakeClient, 'Identify Extreme Job 2');
     assert.equal(second.title, 'Extreme Job');
-    assert.deepEqual(calls.map((c) => c.model), ['gemini-2.5-flash']);
+    assert.deepEqual(calls.map((c) => c.model), ['gemini-4-hydrogen']);
+
+    // If both Neon and Hydrogen return 503, falls over to gemini-3.8-flash
+    _resetAiTaggerCooldownsForTests();
+    calls.length = 0;
+    const bothBusyClient = {
+      interactions: {
+        async create(params, opts) {
+          calls.push({ model: params.model, maxRetries: opts?.maxRetries });
+          if (params.model === 'gemini-4-neon' || params.model === 'gemini-4-hydrogen') {
+            throw Object.assign(new Error('503 UNAVAILABLE: high demand'), { status: 503 });
+          }
+          return {
+            output_text: JSON.stringify({
+              title: 'Extreme Job',
+              type: 'movie',
+              year: 2019,
+              plot: 'Narcotics detectives open a fried chicken restaurant as cover.',
+              genres: ['Action', 'Comedy'],
+            }),
+          };
+        },
+      },
+    };
+    const third = await generateGroundedMetadataJson(bothBusyClient, 'Identify Extreme Job 3');
+    assert.equal(third.title, 'Extreme Job');
+    assert.deepEqual(calls.map((c) => c.model), ['gemini-4-neon', 'gemini-4-hydrogen', 'gemini-3.8-flash']);
 
     // Non-retryable 402 billing depletion does NOT fall back across models
     _resetAiTaggerCooldownsForTests();
@@ -210,7 +234,7 @@ test('generateGroundedMetadataJson fails over across active Gemini models on 503
       },
     };
     await assert.rejects(() => generateGroundedMetadataJson(depletedClient, 'Identify'), /prepayment credits are depleted/);
-    assert.deepEqual(calls.map((c) => c.model), ['gemini-3.8-flash']);
+    assert.deepEqual(calls.map((c) => c.model), ['gemini-4-neon']);
   } finally {
     _resetAiTaggerCooldownsForTests();
   }

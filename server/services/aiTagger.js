@@ -359,15 +359,15 @@ export function _resetAiTaggerCooldownsForTests() {
   aiTaggerModelCooldownUntil.clear();
 }
 
-export function buildMetadataFallbackChain(primaryModel = process.env.GEMINI_MODEL || 'gemini-3.8-flash') {
-  const primary = String(primaryModel || 'gemini-3.8-flash').trim();
+export function buildMetadataFallbackChain(primaryModel = process.env.GEMINI_MODEL || 'gemini-4-neon') {
+  const primary = String(primaryModel || 'gemini-4-neon').trim();
   const envFallbacks = String(process.env.GEMINI_FALLBACK_MODELS || '')
     .split(',')
     .map((m) => m.trim())
     .filter(Boolean);
   const defaults = envFallbacks.length
     ? envFallbacks
-    : ['gemini-2.5-flash', 'gemini-3.5-flash-lite', 'gemini-2.5-pro', 'gemini-4-hydrogen'];
+    : ['gemini-4-hydrogen', 'gemini-3.8-flash'];
   return [...new Set([primary, ...defaults].filter(Boolean))];
 }
 
@@ -428,7 +428,7 @@ function choosePreferredSeriesName(candidate, existingCanonical) {
 }
 
 export async function generateGroundedMetadataJson(client, prompt) {
-  const chain = buildMetadataFallbackChain(process.env.GEMINI_MODEL || 'gemini-3.8-flash');
+  const chain = buildMetadataFallbackChain(process.env.GEMINI_MODEL || 'gemini-4-neon');
   const now = Date.now();
   const orderedModels = [
     ...chain.filter((m) => now >= (aiTaggerModelCooldownUntil.get(m) || 0)),

@@ -1,4 +1,3 @@
-import fs from 'fs';
 import { EventEmitter } from 'events';
 import crypto from 'crypto';
 import path from 'path';
@@ -9,6 +8,12 @@ import { downloadsDB, mediaDB } from '../db/database.js';
 import { enrichMediaMetadata } from './aiTagger.js';
 import { getOrProbeDuration, getOrGenerateThumbnail } from './transcoder.js';
 import { detectSocialPlatform, detectPlaylistIntent, downloadSocialMediaToGcs } from './socialDownloader.js';
+import {
+  EvictingChunkStore,
+  computeSlidingWindow,
+  computeSharedBoundaryPieces,
+  streamTorrentFileToWritable,
+} from './torrentStream.js';
 
 export const downloadEvents = new EventEmitter();
 downloadEvents.setMaxListeners(50);
@@ -616,11 +621,18 @@ async function processTorrentDownload(id, torrentSource, customName, category = 
       peers: 0,
     });
 
+    let chunkStore = null;
     const torrent = client.add(torrentSource, {
       announce: PUBLIC_TRACKERS,
       deselect: true,
       destroyStoreOnDestroy: true,
-      storeCacheSlots: 5,
+      store: EvictingChunkStore,
+      storeCacheSlots: 0,
+      storeOpts: {
+        onCreate: (store) => {
+          chunkStore = store;
+        },
+      },
     });
     const job = activeJobs.get(id);
     if (job) {
@@ -672,12 +684,18 @@ async function processTorrentDownload(id, torrentSource, customName, category = 
     }, 3500);
 
     torrent.on('ready', async () => {
+      clearInterval(discoveryInterval);
+      const activeChunkStore = chunkStore || torrent.store?.store || torrent.store;
+      if (job) {
+        job.chunkStore = activeChunkStore;
+      }
+
       console.log(`[Torrent] Metadata ready for: "${torrent.name}" (total ${torrent.files.length} file(s))`);
 
       // Deselect all pieces across the torrent to prevent concurrent multi-gigabyte background downloads
       try {
         if (torrent.pieces && torrent.pieces.length > 0) {
-          torrent.deselect(0, torrent.pieces.length - 1, false);
+          torrent.deselect(0, torrent.pieces.length - 1);
         }
       } catch (err) {
         console.warn('[Torrent] Deselect warning on ready:', err.message);
@@ -701,8 +719,15 @@ async function processTorrentDownload(id, torrentSource, customName, category = 
       // Calculate total bytes across all target files
       const totalBytes = targetFiles.reduce((sum, f) => sum + f.length, 0);
       const isMultiFile = targetFiles.length > 1;
+      const winInfo = computeSlidingWindow(torrent.pieceLength);
+      const pieceMb = (torrent.pieceLength / (1024 * 1024)).toFixed(2);
+      const windowMb = Math.round((winInfo.windowPieces * torrent.pieceLength) / (1024 * 1024));
 
-      console.log(`[Torrent] Downloading ${targetFiles.length} media file(s) for "${torrent.name}", total ${(totalBytes / (1024 * 1024)).toFixed(1)} MB`);
+      console.log(
+        `[Torrent] Downloading ${targetFiles.length} media file(s) for "${torrent.name}", ` +
+        `total ${(totalBytes / (1024 * 1024)).toFixed(1)} MB ` +
+        `(piece=${pieceMb} MiB, sliding window=${winInfo.windowPieces} pieces / ~${windowMb} MiB, zero-tmpfs)`
+      );
 
       const effectiveName = (customName && customName !== 'Torrent Ingestion') ? customName : null;
       const singleTargetName = (!isMultiFile && effectiveName)
@@ -776,11 +801,7 @@ async function processTorrentDownload(id, torrentSource, customName, category = 
 
         console.log(`[Torrent] Starting file ${i + 1}/${targetFiles.length}: "${cleanFilename}" (${(fileBytes / (1024 * 1024)).toFixed(1)} MB)`);
 
-        // Select pieces ONLY for this active file
-        try {
-          currentFile.select();
-        } catch (_) {}
-
+        const keepPiecesAfterFile = computeSharedBoundaryPieces(targetFiles, i, torrent.pieceLength);
         const MAX_FILE_RETRIES = 3;
         let fileSuccess = false;
         let lastStreamErr = null;
@@ -792,85 +813,36 @@ async function processTorrentDownload(id, torrentSource, customName, category = 
             break;
           }
 
+          const writeStream = createWriteStream(gcsPath);
+          const fileAbortController = new AbortController();
           try {
-            await new Promise((resolve, reject) => {
-              const writeStream = createWriteStream(gcsPath);
-              const readStream = currentFile.createReadStream();
-              try {
-                if (typeof writeStream.setMaxListeners === 'function') writeStream.setMaxListeners(30);
-                if (typeof readStream.setMaxListeners === 'function') readStream.setMaxListeners(30);
-              } catch (_) {}
-              let currentFileDownloaded = 0;
-              let lastDataReceived = Date.now();
-              let isDone = false;
-              let watchdogTimer = null;
+            if (typeof writeStream.setMaxListeners === 'function') writeStream.setMaxListeners(30);
+          } catch (_) {}
 
-              if (job) {
-                job.currentWriteStream = writeStream;
-                job.currentReadStream = readStream;
-              }
+          if (job) {
+            job.currentWriteStream = writeStream;
+            job.currentReadStream = null;
+            job.abortController = fileAbortController;
+          }
 
-              const cleanup = () => {
-                if (watchdogTimer) {
-                  clearInterval(watchdogTimer);
-                  watchdogTimer = null;
-                }
-                try { readStream.unpipe(writeStream); } catch (_) {}
-                try { readStream.removeAllListeners(); } catch (_) {}
-                try { readStream.destroy(); } catch (_) {}
-                try { writeStream.destroy(); } catch (_) {}
-              };
+          lastProgressTime = Date.now();
+          lastProgressBytes = totalDownloadedPrev;
 
-              // Active stall watchdog
-              watchdogTimer = setInterval(() => {
-                if (isDone) return;
-                const checkJob = activeJobs.get(id);
-                if (!checkJob || checkJob.status === 'failed' || checkJob.status === 'paused') {
-                  isDone = true;
-                  cleanup();
-                  reject(new Error('Download stopped or paused'));
-                  return;
-                }
-
-                const idleTime = Date.now() - lastDataReceived;
-                const peers = torrent.numPeers || 0;
-
-                // If idle for more than 4 seconds, update UI with realistic speed (0) and state
-                if (idleTime > 4000) {
-                  const idleStatus = peers === 0
-                    ? (isMultiFile ? `Searching for peers [${i + 1}/${targetFiles.length}]...` : 'Searching for peers...')
-                    : (isMultiFile ? `Waiting for pieces [${i + 1}/${targetFiles.length}] (${peers} peers)...` : `Waiting for pieces (${peers} peers)...`);
-
-                  updateDownload(id, {
-                    speed: 0,
-                    peers,
-                    status_text: idleStatus,
-                  });
-
-                  // Re-announce to trackers/DHT if 0 peers for > 30s
-                  if (peers === 0 && idleTime > 30000 && typeof torrent.discovery?.tracker?.announce === 'function') {
-                    try { torrent.discovery.tracker.announce(); } catch (_) {}
-                  }
-                }
-
-                // If completely stalled for 120 seconds without a single byte, abort this attempt to recover
-                if (idleTime > 120000) {
-                  isDone = true;
-                  console.warn(`[Torrent] Stream for "${cleanFilename}" stalled for 120s with no data. Aborting attempt ${attempt}...`);
-                  cleanup();
-                  reject(new Error('Stream stalled: no data received for 120s'));
-                }
-              }, 2000);
-
-              readStream.on('data', (chunk) => {
-                lastDataReceived = Date.now();
-                currentFileDownloaded += chunk.length;
+          try {
+            const streamStats = await streamTorrentFileToWritable({
+              torrent,
+              file: currentFile,
+              chunkStore: activeChunkStore,
+              writeStream,
+              keepPiecesAfterFile,
+              signal: fileAbortController.signal,
+              onBytesWritten: (_delta, currentFileDownloaded) => {
                 const totalSoFar = totalDownloadedPrev + currentFileDownloaded;
                 const now = Date.now();
                 const elapsed = (now - lastProgressTime) / 1000;
 
                 if (elapsed >= 0.8) {
-                  const speed = (totalSoFar - lastProgressBytes) / elapsed;
+                  const speed = Math.max(0, (totalSoFar - lastProgressBytes) / elapsed);
                   const progress = totalBytes > 0 ? (totalSoFar / totalBytes) * 100 : 0;
 
                   updateDownload(id, {
@@ -886,82 +858,96 @@ async function processTorrentDownload(id, torrentSource, customName, category = 
                   lastProgressTime = now;
                   lastProgressBytes = totalSoFar;
                 }
-              });
-
-              readStream.on('error', (err) => {
-                if (isDone) return;
-                isDone = true;
-                cleanup();
-                console.error(`[Torrent Read Error for ${cleanFilename}]:`, err.message);
-                reject(err);
-              });
-
-              writeStream.on('error', (err) => {
-                if (isDone) return;
-                isDone = true;
-                cleanup();
-                console.error(`[GCS Write Error for ${cleanFilename}]:`, err.message);
-                reject(err);
-              });
-
-              writeStream.on('finish', async () => {
-                if (isDone) return;
-                isDone = true;
-                cleanup();
-
-                // Cease chunk requests for this completed file
-                try {
-                  currentFile.deselect();
-                } catch (_) {}
-
-                // Truncate and unlink completed file in tmpfs to immediately reclaim RAM on Cloud Run
-                try {
-                  const candidatePaths = [
-                    path.join(torrent.path || '/tmp', currentFile.path),
-                    path.join('/tmp', currentFile.path),
-                    path.join('/tmp/webtorrent', currentFile.path),
-                  ];
-                  for (const lp of candidatePaths) {
-                    if (fs.existsSync(lp)) {
-                      try { await fs.promises.truncate(lp, 0); } catch (_) {}
-                      try { await fs.promises.unlink(lp); } catch (_) {}
-                      console.log(`[Torrent] Reclaimed tmpfs disk space for: ${currentFile.name} (${lp})`);
-                    }
-                  }
-                } catch (truncErr) {
-                  console.warn(`[Torrent] Could not clean local file ${currentFile.name}:`, truncErr.message);
+              },
+              onIdle: ({ peers, phase, receivingCurrentPiece }) => {
+                let idleStatus;
+                if (phase === 'uploading_gcs' || phase === 'finalizing_gcs') {
+                  idleStatus = isMultiFile
+                    ? `Uploading [${i + 1}/${targetFiles.length}] to GCS...`
+                    : 'Uploading to GCS...';
+                } else if (peers === 0) {
+                  idleStatus = isMultiFile
+                    ? `Searching for peers [${i + 1}/${targetFiles.length}]...`
+                    : 'Searching for peers...';
+                } else if (receivingCurrentPiece) {
+                  idleStatus = isMultiFile
+                    ? `Downloading piece [${i + 1}/${targetFiles.length}] (${peers} peers)...`
+                    : `Downloading piece (${peers} peers)...`;
+                } else {
+                  idleStatus = isMultiFile
+                    ? `Waiting for pieces [${i + 1}/${targetFiles.length}] (${peers} peers)...`
+                    : `Waiting for pieces (${peers} peers)...`;
                 }
 
-                totalDownloadedPrev += fileBytes;
-                console.log(`[Torrent] Successfully saved file ${i + 1}/${targetFiles.length} to GCS: ${cleanFilename}`);
-
-                // Immediately enrich and index this completed file into Kodimi media catalog!
-                try {
-                  const gcsCreatedAt = await resolveGcsTimestamp(cleanFilename);
-                  const metadata = await enrichMediaMetadata(cleanFilename, fileBytes, torrent.name, { category });
-                  const saved = await mediaDB.upsert({
-                    ...metadata,
-                    gcs_path: cleanFilename,
-                    gcs_created_at: gcsCreatedAt,
-                    created_at: gcsCreatedAt,
-                  });
-                  getOrProbeDuration(saved.id, cleanFilename)
-                    .then(() => getOrGenerateThumbnail(saved.id, cleanFilename, '42'))
-                    .catch(() => {});
-                  console.log(`[Catalog] Automatically indexed multi-file item: ${metadata.title}`);
-                } catch (err) {
-                  console.error(`[Catalog] Failed to auto-index ${cleanFilename}:`, err.message);
-                }
-
-                resolve();
-              });
-
-              readStream.pipe(writeStream);
+                updateDownload(id, {
+                  speed: 0,
+                  peers,
+                  status_text: idleStatus,
+                });
+              },
+              onMilestone: ({ percent, chunkStoreBytes, peakChunkStoreBytes, rssBytes, heapUsedBytes, peers }) => {
+                console.log(
+                  `[Torrent] "${cleanFilename}" ${percent}% streamed to GCS ` +
+                  `(peers=${peers}, chunkBuf=${(chunkStoreBytes / (1024 * 1024)).toFixed(1)} MiB, ` +
+                  `peakBuf=${(peakChunkStoreBytes / (1024 * 1024)).toFixed(1)} MiB, ` +
+                  `RSS=${(rssBytes / (1024 * 1024)).toFixed(0)} MiB, ` +
+                  `heap=${(heapUsedBytes / (1024 * 1024)).toFixed(0)} MiB)`
+                );
+              },
             });
+
+            if (job) {
+              job.currentWriteStream = null;
+              job.abortController = null;
+            }
+
+            totalDownloadedPrev += fileBytes;
+            const completedProg = totalBytes > 0 ? (totalDownloadedPrev / totalBytes) * 100 : 100;
+            updateDownload(id, {
+              downloaded_bytes: totalDownloadedPrev,
+              progress: Math.min(100, Math.round(completedProg * 10) / 10),
+              peers: torrent.numPeers || 0,
+            });
+
+            const rssMb = (process.memoryUsage().rss / (1024 * 1024)).toFixed(0);
+            const peakBufMb = (streamStats.peakBytesStored / (1024 * 1024)).toFixed(1);
+            console.log(
+              `[Torrent] Successfully saved file ${i + 1}/${targetFiles.length} to GCS: ${cleanFilename} ` +
+              `(peak chunk buffer=${peakBufMb} MiB, evicted=${streamStats.evictedCount} pieces, RSS=${rssMb} MiB)`
+            );
+
+            // Immediately enrich and index this completed file into Kodimi media catalog!
+            try {
+              const gcsCreatedAt = await resolveGcsTimestamp(cleanFilename);
+              const metadata = await enrichMediaMetadata(cleanFilename, fileBytes, torrent.name, { category });
+              const saved = await mediaDB.upsert({
+                ...metadata,
+                gcs_path: cleanFilename,
+                gcs_created_at: gcsCreatedAt,
+                created_at: gcsCreatedAt,
+              });
+              getOrProbeDuration(saved.id, cleanFilename)
+                .then(() => getOrGenerateThumbnail(saved.id, cleanFilename, '42'))
+                .catch(() => {});
+              console.log(`[Catalog] Automatically indexed multi-file item: ${metadata.title}`);
+            } catch (err) {
+              console.error(`[Catalog] Failed to auto-index ${cleanFilename}:`, err.message);
+            }
 
             fileSuccess = true;
             break;
           } catch (streamErr) {
+            if (job) {
+              job.currentWriteStream = null;
+              job.abortController = null;
+            }
+
+            const curAfterErr = activeJobs.get(id);
+            if (!curAfterErr || curAfterErr.status === 'failed' || curAfterErr.status === 'paused') {
+              console.log(`[Torrent] Job ${id} was stopped during file ${i + 1}/${targetFiles.length}, halting.`);
+              break;
+            }
+
             lastStreamErr = streamErr;
             console.warn(`[Torrent] File ${i + 1}/${targetFiles.length} (${cleanFilename}) attempt ${attempt}/${MAX_FILE_RETRIES} failed: ${streamErr.message}`);
             if (attempt < MAX_FILE_RETRIES) {
@@ -974,9 +960,15 @@ async function processTorrentDownload(id, torrentSource, customName, category = 
           }
         }
 
+        const jobAfterAttempts = activeJobs.get(id);
+        if (!jobAfterAttempts || jobAfterAttempts.status === 'failed' || jobAfterAttempts.status === 'paused') {
+          break;
+        }
+
         if (!fileSuccess) {
           console.error(`[Torrent] Failed while processing ${cleanFilename} after ${MAX_FILE_RETRIES} attempts:`, lastStreamErr?.message);
           failDownload(id, `File download failed: ${lastStreamErr?.message}`);
+          try { activeChunkStore?.clear?.(); } catch (_) {}
           try { torrent.destroy({ destroyStore: true }); } catch (_) {}
           return;
         }
@@ -988,11 +980,16 @@ async function processTorrentDownload(id, torrentSource, customName, category = 
         console.log(`[Torrent] Successfully completed all ${targetFiles.length} file(s) for: ${torrent.name}`);
         completeDownload(id, isMultiFile ? torrent.name : singleTargetName, totalBytes, isMultiFile);
       }
+      try { activeChunkStore?.clear?.(); } catch (_) {}
       try { torrent.destroy({ destroyStore: true }); } catch (_) {}
     });
 
     torrent.on('error', (err) => {
-      failDownload(id, `Torrent error: ${err.message}`);
+      clearInterval(discoveryInterval);
+      const cur = activeJobs.get(id);
+      if (cur && cur.status !== 'paused') {
+        failDownload(id, `Torrent error: ${err.message}`);
+      }
     });
   } catch (err) {
     failDownload(id, err.message);
@@ -1158,7 +1155,15 @@ function failDownload(id, errorMsg) {
 }
 
 function broadcastProgress(data) {
-  const { torrent, currentReadStream, currentWriteStream, childProcess, ...cleanData } = data;
+  const {
+    torrent,
+    chunkStore,
+    currentReadStream,
+    currentWriteStream,
+    childProcess,
+    abortController,
+    ...cleanData
+  } = data;
   downloadEvents.emit('progress', cleanData);
 }
 
@@ -1171,6 +1176,9 @@ export function pauseDownload(id) {
     if (job.childProcess) {
       try { job.childProcess.kill('SIGKILL'); } catch (_) {}
     }
+    if (job.chunkStore) {
+      try { job.chunkStore.clear(); } catch (_) {}
+    }
     if (job.torrent) {
       try { job.torrent.destroy({ destroyStore: true }); } catch (_) {}
     }
@@ -1178,7 +1186,7 @@ export function pauseDownload(id) {
       try { job.currentReadStream.destroy(); } catch (_) {}
     }
     if (job.currentWriteStream) {
-      try { job.currentWriteStream.end(); } catch (_) {}
+      try { job.currentWriteStream.destroy(); } catch (_) {}
     }
     job.status = 'paused';
     job.status_text = 'Paused by user';
@@ -1246,6 +1254,9 @@ export function cancelDownload(id, shouldUpsert = true) {
     if (job.childProcess) {
       try { job.childProcess.kill('SIGKILL'); } catch (_) {}
     }
+    if (job.chunkStore) {
+      try { job.chunkStore.clear(); } catch (_) {}
+    }
     if (job.torrent) {
       try { job.torrent.destroy({ destroyStore: true }); } catch (_) {}
     }
@@ -1253,7 +1264,7 @@ export function cancelDownload(id, shouldUpsert = true) {
       try { job.currentReadStream.destroy(); } catch (_) {}
     }
     if (job.currentWriteStream) {
-      try { job.currentWriteStream.end(); } catch (_) {}
+      try { job.currentWriteStream.destroy(); } catch (_) {}
     }
     job.status = 'failed';
     job.error = 'Cancelled by user';

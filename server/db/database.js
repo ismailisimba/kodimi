@@ -1985,8 +1985,8 @@ export const downloadsDB = {
   },
 
   upsert: (dl) => {
-    // Strip runtime stream, childProcess, abortController & torrent instances that cannot be serialized to MongoDB
-    const { torrent, currentReadStream, currentWriteStream, childProcess, abortController, ...cleanData } = dl;
+    // Strip runtime stream, childProcess, abortController, chunkStore & torrent instances that cannot be serialized to MongoDB
+    const { torrent, chunkStore, currentReadStream, currentWriteStream, childProcess, abortController, ...cleanData } = dl;
     const docData = {
       ...cleanData,
       updated_at: new Date(),
@@ -2002,7 +2002,7 @@ export const downloadsDB = {
   },
 
   upsertAsync: async (dl) => {
-    const { torrent, currentReadStream, currentWriteStream, childProcess, abortController, ...cleanData } = dl;
+    const { torrent, chunkStore, currentReadStream, currentWriteStream, childProcess, abortController, ...cleanData } = dl;
     const docData = {
       ...cleanData,
       updated_at: new Date(),

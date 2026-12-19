@@ -208,6 +208,26 @@ export const IptvHealthModel = mongoose.model('IptvHealth', IptvHealthSchema);
 export const AuthLockoutModel = mongoose.model('AuthLockout', AuthLockoutSchema);
 export const ResetRequestModel = mongoose.model('ResetRequest', ResetRequestSchema);
 
+const WatchSessionSchema = new mongoose.Schema({
+  session_id: { type: String, required: true, unique: true, index: true },
+  profile_id: { type: String, required: true, default: 'default', index: true },
+  kind: { type: String, enum: ['iptv', 'vod'], default: 'iptv', index: true },
+  channel_id: { type: String, default: '' },
+  channel_name: { type: String, default: '' },
+  category: { type: String, default: '' },
+  country: { type: String, default: '' },
+  mode: { type: String, enum: ['proxy', 'transcode'], default: 'proxy' },
+  started_at: { type: Date, default: Date.now, index: true },
+  last_seen_at: { type: Date, default: Date.now, index: true },
+  duration_sec: { type: Number, default: 0 },
+  ended: { type: Boolean, default: false },
+});
+WatchSessionSchema.index({ profile_id: 1, last_seen_at: -1 });
+// Auto-expire watch session logs after 180 days to keep MongoDB Atlas M0 storage bounded
+WatchSessionSchema.index({ last_seen_at: 1 }, { expireAfterSeconds: 180 * 24 * 60 * 60 });
+
+export const WatchSessionModel = mongoose.model('WatchSession', WatchSessionSchema);
+
 export function sanitizeProfile(profile) {
   if (!profile) return null;
   const { passcode_hash, passcode_fingerprint, _id, __v, ...rest } = profile;
@@ -2068,6 +2088,38 @@ export const iptvHealthDB = {
   },
 };
 
+export const watchSessionsDB = {
+  upsertSession: async (doc) => {
+    if (mongoose.connection.readyState !== 1 || !doc?.session_id) return;
+    try {
+      await WatchSessionModel.updateOne(
+        { session_id: doc.session_id },
+        {
+          $set: {
+            profile_id: doc.profile_id || 'default',
+            kind: doc.kind || 'iptv',
+            channel_id: doc.channel_id || '',
+            channel_name: doc.channel_name || '',
+            category: doc.category || '',
+            country: doc.country || '',
+            mode: doc.mode || 'proxy',
+            last_seen_at: doc.last_seen_at || new Date(),
+            duration_sec: Math.max(0, Math.round(Number(doc.duration_sec) || 0)),
+            ended: Boolean(doc.ended),
+          },
+          $setOnInsert: {
+            session_id: doc.session_id,
+            started_at: doc.started_at || new Date(),
+          },
+        },
+        { upsert: true }
+      );
+    } catch (err) {
+      console.warn('[WatchSession DB Upsert Warning]:', err.message);
+    }
+  },
+};
+
 export default {
   initDatabase,
   ensureMediaCacheFresh,
@@ -2079,4 +2131,5 @@ export default {
   resetRequestsDB,
   downloadsDB,
   iptvHealthDB,
+  watchSessionsDB,
 };

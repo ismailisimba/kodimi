@@ -105,6 +105,7 @@ router.get('/proxy', requireAuth, async (req, res) => {
   await proxyHlsStream(String(url), req, res, {
     channelId: channelId ? String(channelId) : '',
     token,
+    profileId: req.user?.profileId || 'default',
   });
 });
 
@@ -120,6 +121,7 @@ router.get('/transcode', requireAuth, async (req, res) => {
 
   await transcodeLiveStream(String(url), quality ? String(quality) : '480p', req, res, {
     channelId: channelId ? String(channelId) : '',
+    profileId: req.user?.profileId || 'default',
   });
 });
 

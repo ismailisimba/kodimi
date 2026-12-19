@@ -4,6 +4,7 @@ import dns from 'node:dns/promises';
 import net from 'node:net';
 import ffmpeg from 'fluent-ffmpeg';
 import { iptvHealthDB } from '../db/database.js';
+import { recordIptvTune, endIptvWatchSession } from './iptvWatchTracker.js';
 
 /**
  * Kodimi Live TV & EPG Service
@@ -1522,8 +1523,21 @@ function getUpstreamHeadersForChannel(channelId, req) {
  * Proxies live HLS streams and segments with SSRF validation, post-redirect base URL rewriting,
  * per-channel Referer/User-Agent injection, clean abort-on-disconnect, and circuit breaker tracking.
  */
+function recordIptvActivity(profileId, channelId, mode = 'proxy') {
+  if (!channelId || !profileId) return;
+  const ch = channelsById.get(channelId) || CURATED_CHANNELS.find((c) => c.id === channelId) || null;
+  recordIptvTune({
+    profileId,
+    channelId,
+    channelName: ch?.name || channelId,
+    category: ch?.category || '',
+    country: ch?.country || '',
+    mode,
+  });
+}
+
 export async function proxyHlsStream(streamUrl, req, res, options = {}) {
-  const { channelId = '', token = '' } = options;
+  const { channelId = '', token = '', profileId = '' } = options;
   const controller = new AbortController();
   const onClientClose = () => {
     try {
@@ -1577,6 +1591,9 @@ export async function proxyHlsStream(streamUrl, req, res, options = {}) {
         res.setHeader('Content-Range', response.headers['content-range']);
       }
       res.status(response.status);
+      if (response.status >= 200 && response.status < 300) {
+        recordIptvActivity(profileId, channelId, 'proxy');
+      }
 
       response.data.on('error', (streamErr) => {
         if (!controller.signal.aborted) {
@@ -1612,6 +1629,7 @@ export async function proxyHlsStream(streamUrl, req, res, options = {}) {
 
     if (textPrefix.includes('#EXTM3U')) {
       if (channelId) recordChannelRuntimeHealth(channelId, true);
+      recordIptvActivity(profileId, channelId, 'proxy');
       const manifestText = buf.toString('utf-8');
       // CRITICAL: Resolve relative sub-playlists & segments against post-redirect finalUrl
       const rewritten = rewriteM3u8(manifestText, finalUrl, { channelId, token });
@@ -1649,7 +1667,7 @@ export async function proxyHlsStream(streamUrl, req, res, options = {}) {
  * SSRF-protected, forwards per-channel Referer/UA headers, and immediately kills FFmpeg on disconnect.
  */
 export async function transcodeLiveStream(streamUrl, quality = '480p', req, res, options = {}) {
-  const { channelId = '' } = options;
+  const { channelId = '', profileId = '' } = options;
 
   let safeUrl;
   try {
@@ -1735,7 +1753,16 @@ export async function transcodeLiveStream(streamUrl, quality = '480p', req, res,
     }
   });
 
+  let headerWritten = false;
+  let watchEnded = false;
+  const finishWatch = () => {
+    if (watchEnded || !headerWritten || !channelId || !profileId) return;
+    watchEnded = true;
+    endIptvWatchSession({ profileId, channelId });
+  };
+
   const killLiveTranscode = () => {
+    finishWatch();
     try {
       command.kill('SIGKILL');
       console.log('[Live Transcode Terminated]: Client socket closed.');
@@ -1745,10 +1772,10 @@ export async function transcodeLiveStream(streamUrl, quality = '480p', req, res,
   res.on('error', killLiveTranscode);
 
   const ffStream = command.pipe();
-  let headerWritten = false;
   ffStream.on('data', (chunk) => {
     if (!headerWritten && !res.headersSent) {
       headerWritten = true;
+      recordIptvActivity(profileId, channelId, 'transcode');
       res.writeHead(200, {
         'Content-Type': 'video/mp4',
         'Cache-Control': 'no-cache, no-store, must-revalidate',
@@ -1760,6 +1787,7 @@ export async function transcodeLiveStream(streamUrl, quality = '480p', req, res,
   });
 
   ffStream.on('end', () => {
+    finishWatch();
     if (!res.headersSent) {
       res.status(502).json({ error: 'Live stream produced no output' });
     } else {

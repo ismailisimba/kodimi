@@ -4,7 +4,7 @@ import path from 'path';
 import axios from 'axios';
 import config from '../config/env.js';
 import { createWriteStream, fileExists, getFileMetadata } from '../config/gcs.js';
-import { downloadsDB, mediaDB } from '../db/database.js';
+import { downloadsDB, mediaDB, ensureMediaCacheFresh } from '../db/database.js';
 import { enrichMediaMetadata } from './aiTagger.js';
 import { getOrProbeDuration, getOrGenerateThumbnail } from './transcoder.js';
 import { detectSocialPlatform, detectPlaylistIntent, downloadSocialMediaToGcs } from './socialDownloader.js';
@@ -14,6 +14,11 @@ import {
   computeSharedBoundaryPieces,
   streamTorrentFileToWritable,
 } from './torrentStream.js';
+import {
+  isSupportedSubtitleFile,
+  matchTorrentSubtitlesToVideos,
+  ingestBundledSubtitlesForMedia,
+} from './torrentSubtitles.js';
 
 export const downloadEvents = new EventEmitter();
 downloadEvents.setMaxListeners(50);
@@ -716,7 +721,31 @@ async function processTorrentDownload(id, torrentSource, customName, category = 
         return;
       }
 
-      // Calculate total bytes across all target files
+      // Discover and map bundled text subtitle files (.srt, .vtt, .ass, .ssa) to their matching videos
+      const subtitleFiles = videoFiles.length > 0
+        ? torrent.files.filter((f) => isSupportedSubtitleFile(f))
+        : [];
+      const matchedSubsByVideo = matchTorrentSubtitlesToVideos(targetFiles, subtitleFiles);
+      const totalMatchedSubtitles = Array.from(matchedSubsByVideo.values()).reduce((sum, list) => sum + list.length, 0);
+
+      // Build unified download sequence [video_0, ...subs_0, video_1, ...subs_1, ...] so boundary pieces
+      // shared between a video and its sidecar subtitles stay in EvictingChunkStore until read.
+      const plannedSequence = [];
+      const videoPlanIndex = new Map();
+      const subPlanIndicesByVideo = new Map();
+      for (let vi = 0; vi < targetFiles.length; vi++) {
+        videoPlanIndex.set(vi, plannedSequence.length);
+        plannedSequence.push(targetFiles[vi]);
+        const matchedSubs = matchedSubsByVideo.get(vi) || [];
+        const indices = [];
+        for (const subEntry of matchedSubs) {
+          indices.push(plannedSequence.length);
+          plannedSequence.push(subEntry.file);
+        }
+        subPlanIndicesByVideo.set(vi, indices);
+      }
+
+      // Calculate total bytes across all target video files
       const totalBytes = targetFiles.reduce((sum, f) => sum + f.length, 0);
       const isMultiFile = targetFiles.length > 1;
       const winInfo = computeSlidingWindow(torrent.pieceLength);
@@ -724,8 +753,9 @@ async function processTorrentDownload(id, torrentSource, customName, category = 
       const windowMb = Math.round((winInfo.windowPieces * torrent.pieceLength) / (1024 * 1024));
 
       console.log(
-        `[Torrent] Downloading ${targetFiles.length} media file(s) for "${torrent.name}", ` +
-        `total ${(totalBytes / (1024 * 1024)).toFixed(1)} MB ` +
+        `[Torrent] Downloading ${targetFiles.length} media file(s)` +
+        `${totalMatchedSubtitles > 0 ? ` + ${totalMatchedSubtitles} bundled subtitle(s)` : ''} ` +
+        `for "${torrent.name}", total ${(totalBytes / (1024 * 1024)).toFixed(1)} MB ` +
         `(piece=${pieceMb} MiB, sliding window=${winInfo.windowPieces} pieces / ~${windowMb} MiB, zero-tmpfs)`
       );
 
@@ -744,14 +774,44 @@ async function processTorrentDownload(id, torrentSource, customName, category = 
       let totalDownloadedPrev = 0;
       let lastProgressTime = Date.now();
       let lastProgressBytes = 0;
+      let totalImportedSubtitles = 0;
+      let singleFileIndexed = false;
+
+      const isJobStopped = () => {
+        const cur = activeJobs.get(id);
+        return !cur || cur.status === 'failed' || cur.status === 'paused';
+      };
+
+      const importBundledSubtitlesForVideo = async (videoIdx, mediaItem) => {
+        const matchedSubs = matchedSubsByVideo.get(videoIdx) || [];
+        if (matchedSubs.length === 0 || !mediaItem || isJobStopped()) return;
+
+        const subResult = await ingestBundledSubtitlesForMedia({
+          torrent,
+          chunkStore: activeChunkStore,
+          mediaItem,
+          matchedSubtitles: matchedSubs,
+          plannedSequence,
+          subPlanIndices: subPlanIndicesByVideo.get(videoIdx) || [],
+          shouldStop: isJobStopped,
+          onAbortController: (ctrl) => {
+            if (job) job.abortController = ctrl;
+          },
+          onStatus: ({ index, total, entry }) => {
+            updateDownload(id, {
+              status_text: `Importing subtitle [${index}/${total}]: ${entry.label}...`,
+            });
+          },
+        });
+        totalImportedSubtitles += subResult.imported.length;
+      };
 
       // Sequentially stream and upload each file to GCS
       for (let i = 0; i < targetFiles.length; i++) {
         const currentFile = targetFiles[i];
 
         // Ensure job has not been cancelled or paused
-        const currentJob = activeJobs.get(id);
-        if (!currentJob || currentJob.status === 'failed' || currentJob.status === 'paused') {
+        if (isJobStopped()) {
           console.log(`[Torrent] Job ${id} was stopped, halting download.`);
           break;
         }
@@ -775,18 +835,30 @@ async function processTorrentDownload(id, torrentSource, customName, category = 
           });
 
           // Ensure already downloaded file is indexed into media catalog
-          if (!mediaDB.getByGcsPath(cleanFilename)) {
+          let existingMedia = mediaDB.getByGcsPath(cleanFilename);
+          if (!existingMedia) {
+            await ensureMediaCacheFresh(false).catch(() => {});
+            existingMedia = mediaDB.getByGcsPath(cleanFilename);
+          }
+          if (!existingMedia) {
             try {
-              const metadata = await enrichMediaMetadata(cleanFilename, fileBytes, torrent.name);
-              const saved = mediaDB.upsert({
+              const gcsCreatedAt = await resolveGcsTimestamp(cleanFilename);
+              const metadata = await enrichMediaMetadata(cleanFilename, fileBytes, torrent.name, { category });
+              existingMedia = await mediaDB.upsert({
                 ...metadata,
                 gcs_path: cleanFilename,
+                gcs_created_at: gcsCreatedAt,
+                created_at: gcsCreatedAt,
               });
-              getOrProbeDuration(saved.id, cleanFilename).catch(() => {});
+              getOrProbeDuration(existingMedia.id, cleanFilename).catch(() => {});
               console.log(`[Catalog] Automatically indexed existing file: ${metadata.title}`);
             } catch (err) {
               console.warn(`[Catalog] Failed to auto-index existing file ${cleanFilename}:`, err.message);
             }
+          }
+          if (existingMedia) {
+            if (!isMultiFile) singleFileIndexed = true;
+            await importBundledSubtitlesForVideo(i, existingMedia);
           }
           continue;
         }
@@ -801,7 +873,11 @@ async function processTorrentDownload(id, torrentSource, customName, category = 
 
         console.log(`[Torrent] Starting file ${i + 1}/${targetFiles.length}: "${cleanFilename}" (${(fileBytes / (1024 * 1024)).toFixed(1)} MB)`);
 
-        const keepPiecesAfterFile = computeSharedBoundaryPieces(targetFiles, i, torrent.pieceLength);
+        const keepPiecesAfterFile = computeSharedBoundaryPieces(
+          plannedSequence,
+          videoPlanIndex.get(i),
+          torrent.pieceLength
+        );
         const MAX_FILE_RETRIES = 3;
         let fileSuccess = false;
         let lastStreamErr = null;
@@ -917,21 +993,27 @@ async function processTorrentDownload(id, torrentSource, customName, category = 
             );
 
             // Immediately enrich and index this completed file into Kodimi media catalog!
+            let indexedMedia = null;
             try {
               const gcsCreatedAt = await resolveGcsTimestamp(cleanFilename);
               const metadata = await enrichMediaMetadata(cleanFilename, fileBytes, torrent.name, { category });
-              const saved = await mediaDB.upsert({
+              indexedMedia = await mediaDB.upsert({
                 ...metadata,
                 gcs_path: cleanFilename,
                 gcs_created_at: gcsCreatedAt,
                 created_at: gcsCreatedAt,
               });
-              getOrProbeDuration(saved.id, cleanFilename)
-                .then(() => getOrGenerateThumbnail(saved.id, cleanFilename, '42'))
+              if (!isMultiFile) singleFileIndexed = true;
+              getOrProbeDuration(indexedMedia.id, cleanFilename)
+                .then(() => getOrGenerateThumbnail(indexedMedia.id, cleanFilename, '42'))
                 .catch(() => {});
-              console.log(`[Catalog] Automatically indexed multi-file item: ${metadata.title}`);
+              console.log(`[Catalog] Automatically indexed torrent item: ${metadata.title}`);
             } catch (err) {
               console.error(`[Catalog] Failed to auto-index ${cleanFilename}:`, err.message);
+            }
+
+            if (indexedMedia) {
+              await importBundledSubtitlesForVideo(i, indexedMedia);
             }
 
             fileSuccess = true;
@@ -977,8 +1059,13 @@ async function processTorrentDownload(id, torrentSource, customName, category = 
       // Check final state
       const finalJob = activeJobs.get(id);
       if (finalJob && finalJob.status !== 'failed' && finalJob.status !== 'paused') {
-        console.log(`[Torrent] Successfully completed all ${targetFiles.length} file(s) for: ${torrent.name}`);
-        completeDownload(id, isMultiFile ? torrent.name : singleTargetName, totalBytes, isMultiFile);
+        const subSuffix = totalImportedSubtitles > 0
+          ? ` + ${totalImportedSubtitles} subtitle(s)`
+          : '';
+        console.log(`[Torrent] Successfully completed all ${targetFiles.length} file(s)${subSuffix} for: ${torrent.name}`);
+        completeDownload(id, isMultiFile ? torrent.name : singleTargetName, totalBytes, isMultiFile || singleFileIndexed, {
+          importedSubtitles: totalImportedSubtitles,
+        });
       }
       try { activeChunkStore?.clear?.(); } catch (_) {}
       try { torrent.destroy({ destroyStore: true }); } catch (_) {}
@@ -1098,12 +1185,15 @@ function updateDownload(id, partial) {
   broadcastProgress(job);
 }
 
-async function completeDownload(id, gcsPath, totalBytes, isMultiFile = false) {
+async function completeDownload(id, gcsPath, totalBytes, skipAutoIndex = false, options = {}) {
   const job = activeJobs.get(id);
   if (!job) return;
 
+  const importedSubtitles = Number(options?.importedSubtitles || 0);
   job.status = 'completed';
-  job.status_text = 'Completed & Saved to GCS';
+  job.status_text = importedSubtitles > 0
+    ? `Completed & Saved to GCS (${importedSubtitles} subtitle${importedSubtitles === 1 ? '' : 's'})`
+    : 'Completed & Saved to GCS';
   job.progress = 100;
   job.speed = 0;
   job.downloaded_bytes = totalBytes;
@@ -1112,8 +1202,8 @@ async function completeDownload(id, gcsPath, totalBytes, isMultiFile = false) {
   activeJobs.delete(id);
   checkAndEmitIdle();
 
-  // Auto-enrich and index into media catalog only for single files (multi-file items are indexed per file)
-  if (!isMultiFile) {
+  // Auto-enrich and index into media catalog when not already indexed during download
+  if (!skipAutoIndex) {
     try {
       const gcsCreatedAt = await resolveGcsTimestamp(gcsPath);
       const metadata = await enrichMediaMetadata(gcsPath, totalBytes, job.name || '', {

@@ -959,23 +959,44 @@ export async function getCustomSubtitleContent(mediaId, customSub) {
 }
 
 /**
- * Converts, validates, and permanently stores a user-uploaded subtitle (.srt, .vtt, .ass) in GCS + MongoDB.
+ * Converts, validates, and permanently stores a subtitle (.srt, .vtt, .ass, .ssa) in GCS + MongoDB.
+ * Supports both manual user uploads (random ID, "(Custom)" label suffix) and automated
+ * torrent-bundled imports (deterministic ID, clean language label, idempotent deduplication).
  */
-export async function saveCustomSubtitle(item, { filename = 'subtitle.srt', label = '', language = 'und', content = '' }) {
+export async function saveCustomSubtitle(
+  item,
+  {
+    filename = 'subtitle.srt',
+    label = '',
+    language = 'und',
+    content = '',
+    id = null,
+    appendCustomSuffix = true,
+    bucket: bucketOverride = null,
+    mediaDb: mediaDbOverride = null,
+    writeLocalCache = true,
+  } = {}
+) {
   const normalizedVtt = convertSubtitleToWebVTT(content, filename);
   if (!normalizedVtt.includes('-->')) {
     throw new Error('No valid subtitle timestamp cues found in uploaded file');
   }
 
-  const subId = `sub_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  const rawId = typeof id === 'string' ? id.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64) : '';
+  const subId = rawId || `sub_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
   const gcsSubKey = `.subtitles/${item.id}_${subId}.vtt`;
   const localFile = path.join(subsDir, `${item.id}_${subId}.vtt`);
 
-  const cleanLabel = (label || filename.replace(/\.(srt|vtt|ass|ssa)$/i, '') || 'Custom Subtitle').trim().slice(0, 60);
+  const baseLabel = (label || filename.replace(/\.(srt|vtt|ass|ssa)$/i, '') || 'Custom Subtitle').trim().slice(0, 60);
+  const finalLabel = appendCustomSuffix
+    ? (baseLabel.includes('(Custom)') ? baseLabel : `${baseLabel} (Custom)`)
+    : baseLabel;
 
   // Save locally & to persistent GCS
-  fs.writeFileSync(localFile, normalizedVtt, 'utf8');
-  const bucket = getBucket();
+  if (writeLocalCache) {
+    fs.writeFileSync(localFile, normalizedVtt, 'utf8');
+  }
+  const bucket = bucketOverride || getBucket();
   await bucket.file(gcsSubKey).save(Buffer.from(normalizedVtt, 'utf8'), {
     contentType: 'text/vtt; charset=utf-8',
     resumable: false,
@@ -986,20 +1007,23 @@ export async function saveCustomSubtitle(item, { filename = 'subtitle.srt', labe
 
   const subRecord = {
     id: subId,
-    label: cleanLabel.includes('(Custom)') ? cleanLabel : `${cleanLabel} (Custom)`,
-    language: (language || 'und').toLowerCase().slice(0, 10),
+    label: finalLabel,
+    language: canonicalizeLanguageCode(language || 'und').slice(0, 10),
     gcs_path: gcsSubKey,
     format: 'vtt',
     created_at: new Date(),
   };
 
-  const existingCustom = Array.isArray(item.custom_subtitles) ? item.custom_subtitles : [];
-  await mediaDB.upsert({
-    ...item,
-    custom_subtitles: [...existingCustom, subRecord],
+  const db = mediaDbOverride || mediaDB;
+  const latestItem = (item?.id && typeof db.getById === 'function' ? db.getById(item.id) : null) || item;
+  const existingCustom = Array.isArray(latestItem.custom_subtitles) ? latestItem.custom_subtitles : [];
+  const mergedCustom = [...existingCustom.filter((s) => s.id !== subId), subRecord];
+  const savedItem = await db.upsert({
+    ...latestItem,
+    custom_subtitles: mergedCustom,
   });
 
-  return { track: subRecord, vtt: normalizedVtt };
+  return { track: subRecord, vtt: normalizedVtt, item: savedItem || { ...latestItem, custom_subtitles: mergedCustom } };
 }
 
 /**
@@ -1559,6 +1583,13 @@ export function canonicalizeLanguageCode(code) {
   return LANGUAGE_ALIASES[raw] || raw;
 }
 
+export function getLanguageDisplayName(code) {
+  const raw = String(code || '').toLowerCase().trim().split(/[-_]/)[0];
+  if (!raw || raw === 'und' || raw === 'unk') return null;
+  const canonical = LANGUAGE_ALIASES[raw] || raw;
+  return LANGUAGE_MAP[canonical] || LANGUAGE_MAP[raw] || null;
+}
+
 export function parseAudioTrackParam(rawValue) {
   if (rawValue === undefined || rawValue === null || rawValue === '' || rawValue === 'auto') {
     return null;
@@ -2021,6 +2052,7 @@ export default {
   registerActiveStream,
   getActiveStreamCount,
   canonicalizeLanguageCode,
+  getLanguageDisplayName,
   parseAudioTrackParam,
   formatChannelLayoutLabel,
   parseAudioStreamsFromProbe,

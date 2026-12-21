@@ -159,7 +159,12 @@ router.get('/:id/subtitles', requireAuth, async (req, res) => {
 
   const customId = req.query.customId ? String(req.query.customId) : null;
   if (customId) {
-    const customSub = (item.custom_subtitles || []).find((s) => s.id === customId);
+    let customSub = (item.custom_subtitles || []).find((s) => s.id === customId);
+    if (!customSub) {
+      await ensureMediaCacheFresh(true);
+      const freshItem = mediaDB.getById(req.params.id);
+      customSub = (freshItem?.custom_subtitles || []).find((s) => s.id === customId);
+    }
     if (!customSub) {
       return res.status(404).send('Custom subtitle not found');
     }
@@ -175,6 +180,7 @@ router.get('/:id/subtitles', requireAuth, async (req, res) => {
  * Returns array of available custom + embedded subtitle streams.
  */
 router.get('/:id/subtitles/tracks', requireAuth, async (req, res) => {
+  await ensureMediaCacheFresh(false);
   const item = await getMediaItemFresh(req.params.id);
   if (!item) {
     return res.status(404).json({ error: 'Media not found' });
@@ -192,7 +198,7 @@ router.get('/:id/subtitles/tracks', requireAuth, async (req, res) => {
  * Upload & Persist Manual Subtitle (.srt, .vtt, .ass, .ssa) to GCS (.subtitles/) + MongoDB (Owner-only).
  */
 router.post('/:id/subtitles/custom', requireAuth, requireOwner, async (req, res) => {
-  const item = mediaDB.getById(req.params.id);
+  const item = await getMediaItemFresh(req.params.id);
   if (!item) {
     return res.status(404).json({ error: 'Media not found' });
   }
@@ -230,7 +236,7 @@ router.post('/:id/subtitles/custom', requireAuth, requireOwner, async (req, res)
  * Delete a persisted custom subtitle track from GCS & MongoDB (Owner-only).
  */
 router.delete('/:id/subtitles/custom/:subId', requireAuth, requireOwner, async (req, res) => {
-  const item = mediaDB.getById(req.params.id);
+  const item = await getMediaItemFresh(req.params.id);
   if (!item) {
     return res.status(404).json({ error: 'Media not found' });
   }
